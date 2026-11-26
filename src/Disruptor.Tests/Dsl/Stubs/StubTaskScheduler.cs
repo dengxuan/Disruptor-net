@@ -1,32 +1,29 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using NUnit.Framework;
 
 namespace Disruptor.Tests.Dsl.Stubs;
 
 public class StubTaskScheduler : TaskScheduler
 {
     private readonly ConcurrentQueue<Thread> _threads = new();
-    private bool _ignoreTasks;
+    private ManualResetEvent _executionSignal = new(true);
     private int _taskCount;
 
     public int TaskCount => _taskCount;
 
     protected override IEnumerable<Task> GetScheduledTasks()
     {
-        return Enumerable.Empty<Task>();
+        return [];
     }
 
     protected override void QueueTask(Task task)
     {
         Interlocked.Increment(ref _taskCount);
 
-        if (Volatile.Read(ref _ignoreTasks))
-            return;
+        var executionSignal = Volatile.Read(ref _executionSignal);
 
         var thread = new Thread(ExecuteTask);
         thread.Start();
@@ -34,6 +31,7 @@ public class StubTaskScheduler : TaskScheduler
 
         void ExecuteTask()
         {
+            executionSignal.WaitOne();
             try
             {
                 TryExecuteTask(task);
@@ -54,20 +52,30 @@ public class StubTaskScheduler : TaskScheduler
         return false;
     }
 
-    public void JoinAllThreads()
+    public bool JoinAllThreads(int millisecondsTimeout)
     {
         while (_threads.TryDequeue(out var thread))
         {
-            if (!thread.Join(5000))
-            {
-                thread.Interrupt();
-                Assert.That(thread.Join(5000), "Failed to stop thread: " + thread);
-            }
+            if (!thread.Join(millisecondsTimeout))
+                return false;
         }
+
+        return true;
     }
 
-    public void IgnoreExecutions()
+    public IDisposable SuspendExecutions()
     {
-        _ignoreTasks = true;
+        var executionSignal = new ManualResetEvent(false);
+        _executionSignal = executionSignal;
+
+        return new SuspendExecutionsScope(executionSignal);
+    }
+
+    private class SuspendExecutionsScope(ManualResetEvent executionSignal) : IDisposable
+    {
+        public void Dispose()
+        {
+            executionSignal.Set();
+        }
     }
 }

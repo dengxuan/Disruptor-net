@@ -1,13 +1,12 @@
 using System;
 using System.Runtime.CompilerServices;
-using System.Threading;
 using System.Threading.Tasks;
 using Disruptor.Util;
 
 namespace Disruptor.Processing;
 
 /// <summary>
-/// A <see cref="WorkProcessor{T}"/> wraps a single <see cref="IWorkHandler{T}"/>, effectively consuming the sequence and ensuring appropriate barriers.
+/// Event processor that runs a <see cref="IWorkHandler{T}"/>.
 ///
 /// Generally, this will be used as part of a <see cref="WorkerPool{T}"/>.
 /// </summary>
@@ -21,8 +20,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
     private readonly IWorkHandler<T> _workHandler;
     private readonly IExceptionHandler<T> _exceptionHandler;
     private readonly Sequence _workSequence;
-    private readonly ManualResetEventSlim _started = new();
-    private volatile int _runState = ProcessorRunStates.Idle;
+    private readonly EventProcessorState _state;
 
     /// <summary>
     /// Construct a <see cref="WorkProcessor{T}"/>.
@@ -39,6 +37,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
         _workHandler = workHandler;
         _exceptionHandler = exceptionHandler;
         _workSequence = workSequence;
+        _state = new EventProcessorState(sequenceBarrier, restartable: false);
 
         // TODO: Move to IWorkHandler with default implementation.
         if (_workHandler is IEventReleaseAware eventReleaseAware)
@@ -48,54 +47,37 @@ public sealed class WorkProcessor<T> : IEventProcessor
     /// <inheritdoc/>
     public Sequence Sequence => _sequence;
 
+    public DependentSequenceGroup DependentSequences => _sequenceBarrier.DependentSequences;
+
     /// <inheritdoc/>
-    public void Halt()
+    public Task Halt()
     {
-        _runState = ProcessorRunStates.Halted;
-        _sequenceBarrier.CancelProcessing();
+        return _state.Halt();
     }
 
-    /// <summary>
-    /// Signal that this <see cref="WorkProcessor{T}"/> should stop when it has finished processing its work sequence.
-    /// </summary>
-    public void HaltLater()
+    public void Dispose()
     {
-        _runState = ProcessorRunStates.Halted;
-    }
-
-    /// <inheritdoc/>
-    public bool IsRunning => _runState == ProcessorRunStates.Running;
-
-    /// <inheritdoc/>
-    public void WaitUntilStarted(TimeSpan timeout)
-    {
-        _started.Wait(timeout);
+        _state.Dispose();
     }
 
     /// <inheritdoc/>
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    public bool IsRunning => _state.IsRunning;
+
+    /// <inheritdoc/>
+    public Task Start(TaskScheduler taskScheduler)
     {
-        return taskScheduler.ScheduleAndStart(Run, taskCreationOptions);
+        var runState = _state.Start();
+        taskScheduler.StartLongRunningTask(() => Run(runState));
+
+        return runState.StartTask;
     }
 
     [MethodImpl(Constants.AggressiveOptimization)]
-    public void Run()
+    private void Run(EventProcessorState.RunState runState)
     {
-        var previousRunState = Interlocked.CompareExchange(ref _runState, ProcessorRunStates.Running, ProcessorRunStates.Idle);
-        if (previousRunState == ProcessorRunStates.Running)
-        {
-            throw new InvalidOperationException("WorkProcessor is already running");
-        }
+        NotifyStart(runState);
 
-        if (previousRunState == ProcessorRunStates.Halted)
-        {
-            throw new InvalidOperationException("WorkProcessor is halted and cannot be restarted");
-        }
-
-        _sequenceBarrier.ResetProcessing();
-
-        NotifyStart();
-
+        var cancellationToken = runState.CancellationToken;
         var processedSequence = true;
         var cachedAvailableSequence = long.MinValue;
         var nextSequence = _sequence.Value;
@@ -112,10 +94,10 @@ public sealed class WorkProcessor<T> : IEventProcessor
 
                 if (processedSequence)
                 {
-                    if (_runState != ProcessorRunStates.Running)
+                    if (runState.IsHalted)
                     {
                         _sequenceBarrier.CancelProcessing();
-                        _sequenceBarrier.ThrowIfCancellationRequested();
+                        break;
                     }
 
                     processedSequence = false;
@@ -135,7 +117,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
                 }
                 else
                 {
-                    var waitResult = _sequenceBarrier.WaitFor(nextSequence);
+                    var waitResult = _sequenceBarrier.WaitForPublishedSequence(nextSequence, cancellationToken);
                     if (waitResult.IsTimeout)
                     {
                         NotifyTimeout(_sequence.Value);
@@ -145,12 +127,9 @@ public sealed class WorkProcessor<T> : IEventProcessor
                     cachedAvailableSequence = waitResult.UnsafeAvailableSequence;
                 }
             }
-            catch (OperationCanceledException) when (_sequenceBarrier.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                if (_runState != ProcessorRunStates.Running)
-                {
-                    break;
-                }
+                break;
             }
             catch (Exception ex)
             {
@@ -160,9 +139,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
             }
         }
 
-        NotifyShutdown();
-
-        _runState = ProcessorRunStates.Halted;
+        NotifyShutdown(runState);
     }
 
     private void NotifyTimeout(long availableSequence)
@@ -177,7 +154,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
         }
     }
 
-    private void NotifyStart()
+    private void NotifyStart(EventProcessorState.RunState runState)
     {
         try
         {
@@ -188,10 +165,10 @@ public sealed class WorkProcessor<T> : IEventProcessor
             _exceptionHandler.HandleOnStartException(ex);
         }
 
-        _started.Set();
+        runState.OnStarted();
     }
 
-    private void NotifyShutdown()
+    private void NotifyShutdown(EventProcessorState.RunState runState)
     {
         try
         {
@@ -202,7 +179,7 @@ public sealed class WorkProcessor<T> : IEventProcessor
             _exceptionHandler.HandleOnShutdownException(ex);
         }
 
-        _started.Reset();
+        runState.OnShutdown();
     }
 
     private class EventReleaser : IEventReleaser

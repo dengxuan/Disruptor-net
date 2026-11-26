@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using Disruptor.Processing;
 using Disruptor.Util;
 using static Disruptor.Util.Constants;
 
@@ -37,10 +36,9 @@ public abstract class RingBuffer : ICursored
     /// Construct a RingBuffer with the full option set.
     /// </summary>
     /// <param name="sequencer">sequencer to handle the ordering of events moving through the RingBuffer.</param>
-    /// <param name="eventType">type of ring buffer events</param>
-    /// <param name="bufferPad">ring buffer padding  as a number of events</param>
+    /// <param name="entries">underlying ring buffer array.</param>
     /// <exception cref="ArgumentException">if bufferSize is less than 1 or not a power of 2</exception>
-    protected RingBuffer(ISequencer sequencer, Type eventType, int bufferPad)
+    protected RingBuffer(ISequencer sequencer, object entries)
     {
         _sequencerDispatcher = new SequencerDispatcher(sequencer);
         _bufferSize = sequencer.BufferSize;
@@ -54,7 +52,7 @@ public abstract class RingBuffer : ICursored
             throw new ArgumentException("bufferSize must be a power of 2");
         }
 
-        _entries = Array.CreateInstance(eventType, _bufferSize + 2 * bufferPad);
+        _entries = entries;
         _indexMask = _bufferSize - 1;
     }
 
@@ -271,17 +269,27 @@ public abstract class RingBuffer : ICursored
     /// Create a new sequence barrier to be used by an event processor to track which messages
     /// are available to be read from the ring buffer given a list of sequences to track.
     /// </summary>
+    /// <param name="eventHandler">The event handler of the target event processor. Can be null for custom event processors or if the event processor is a <see cref="IWorkHandler{T}"/> processor.</param>
     /// <param name="sequencesToTrack">the additional sequences to track</param>
     /// <returns>A sequence barrier that will track the specified sequences.</returns>
-    public SequenceBarrier NewBarrier(params Sequence[] sequencesToTrack)
+    public SequenceBarrier NewBarrier(IEventHandler eventHandler, params Sequence[] sequencesToTrack)
     {
-        return _sequencerDispatcher.Sequencer.NewBarrier(sequencesToTrack);
+        return NewBarrier(SequenceWaiterOwner.EventHandler(eventHandler), sequencesToTrack);
     }
 
     /// <summary>
-    /// Get the current cursor value for the ring buffer.  The actual value received
-    /// will depend on the type of <see cref="ISequencer"/> that is being used.
+    /// Create a new sequence barrier to be used by an event processor to track which messages
+    /// are available to be read from the ring buffer given a list of sequences to track.
     /// </summary>
+    /// <param name="owner">The owner of the sequence waiter.</param>
+    /// <param name="sequencesToTrack">the additional sequences to track</param>
+    /// <returns>A sequence barrier that will track the specified sequences.</returns>
+    public SequenceBarrier NewBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
+    {
+        return _sequencerDispatcher.Sequencer.NewBarrier(owner, sequencesToTrack);
+    }
+
+    /// <inheritdoc cref="ICursored.Cursor"/>.
     public long Cursor => _sequencerDispatcher.Sequencer.Cursor;
 
     /// <summary>

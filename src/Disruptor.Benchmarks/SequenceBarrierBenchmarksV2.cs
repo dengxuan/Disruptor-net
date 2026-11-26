@@ -3,21 +3,24 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
+using Disruptor.Processing;
 using Disruptor.Util;
 
 namespace Disruptor.Benchmarks;
 
 public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposable
 {
-    private readonly CustomSequenceBarrier _requesterSequenceBarrier;
-    private readonly CustomSequenceBarrier _replierSequenceBarrier;
+    private readonly SequenceBarrier _requesterSequenceBarrier;
+    private readonly SequenceBarrier _replierSequenceBarrier;
+    private readonly CancellationTokenSource _replierCancellationTokenSource;
     private readonly Task _replierTask;
     private readonly ManualResetEventSlim _replierStarted = new();
 
     public SequenceBarrierBenchmarksV2()
     {
-        _requesterSequenceBarrier = new CustomSequenceBarrier(_requesterSequencer, _requesterSequencer.GetWaitStrategy(), _requesterSequencer.GetCursorSequence(), Array.Empty<Sequence>());
-        _replierSequenceBarrier = new CustomSequenceBarrier(_replierSequencer, _replierSequencer.GetWaitStrategy(), _replierSequencer.GetCursorSequence(), Array.Empty<Sequence>());
+        _requesterSequenceBarrier = _requesterSequencer.NewBarrier(null, _requesterSequencer.GetCursorSequence());
+        _replierSequenceBarrier = _replierSequencer.NewBarrier(null, _replierSequencer.GetCursorSequence());
+        _replierCancellationTokenSource = new CancellationTokenSource();
 
         _replierTask = Task.Run(RunReplier);
         _replierStarted.Wait();
@@ -25,12 +28,19 @@ public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposabl
 
     public void Dispose()
     {
+        _replierCancellationTokenSource.Cancel();
         _replierSequenceBarrier.CancelProcessing();
         _replierTask.Wait();
     }
 
     [Benchmark(OperationsPerInvoke = OperationsPerInvoke)]
     public void Run()
+    {
+        Run(new EventProcessorHelpers.MultiProducerSequencerPublishedSequenceReader((MultiProducerSequencer)_requesterSequenceBarrier.Sequencer));
+    }
+
+    private void Run<T>(T publishedSequenceReader)
+        where T : struct, IPublishedSequenceReader
     {
         for (var i = 0; i < OperationsPerInvoke; i++)
         {
@@ -41,9 +51,9 @@ public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposabl
             SequenceWaitResult result;
             do
             {
-                result = _requesterSequenceBarrier.WaitFor<ISequenceBarrierOptions.None>(seq);
+                result = _requesterSequenceBarrier.WaitFor(seq);
             }
-            while (result.IsTimeout || result.UnsafeAvailableSequence < seq);
+            while (result.IsTimeout || publishedSequenceReader.GetHighestPublishedSequence(seq, result.UnsafeAvailableSequence) < seq);
 
             BeforePublication();
         }
@@ -51,7 +61,15 @@ public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposabl
 
     private void RunReplier()
     {
+        RunReplier(new EventProcessorHelpers.MultiProducerSequencerPublishedSequenceReader((MultiProducerSequencer)_replierSequenceBarrier.Sequencer));
+    }
+
+    private void RunReplier<T>(T publishedSequenceReader)
+        where T : struct, IPublishedSequenceReader
+    {
         _replierStarted.Set();
+
+        var cancellationToken = _replierCancellationTokenSource.Token;
 
         try
         {
@@ -64,9 +82,9 @@ public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposabl
                 SequenceWaitResult result;
                 do
                 {
-                    result = _replierSequenceBarrier.WaitFor<ISequenceBarrierOptions.None>(sequence);
+                    result = _replierSequenceBarrier.WaitFor(sequence, cancellationToken);
                 }
-                while (result.IsTimeout || result.UnsafeAvailableSequence < sequence);
+                while (result.IsTimeout || publishedSequenceReader.GetHighestPublishedSequence(sequence, result.UnsafeAvailableSequence) < sequence);
 
                 BeforePublication();
 
@@ -78,89 +96,6 @@ public class SequenceBarrierBenchmarksV2 : SequenceBarrierBenchmarks, IDisposabl
         catch (OperationCanceledException e)
         {
             Console.WriteLine(e);
-        }
-    }
-
-    private sealed class CustomSequenceBarrier
-    {
-        private readonly ISequencer _sequencer;
-        private readonly IWaitStrategy _waitStrategy;
-        private readonly DependentSequenceGroup _dependentSequences;
-        private CancellationTokenSource _cancellationTokenSource;
-
-        public CustomSequenceBarrier(ISequencer sequencer, IWaitStrategy waitStrategy, Sequence cursorSequence, Sequence[] dependentSequences)
-        {
-            _sequencer = sequencer;
-            _waitStrategy = waitStrategy;
-            _dependentSequences = new DependentSequenceGroup(cursorSequence, dependentSequences);
-            _cancellationTokenSource = new CancellationTokenSource();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining | Constants.AggressiveOptimization)]
-        public SequenceWaitResult WaitFor<TSequenceBarrierOptions>(long sequence)
-            where TSequenceBarrierOptions : ISequenceBarrierOptions
-        {
-            _cancellationTokenSource.Token.ThrowIfCancellationRequested();
-
-            var availableSequence = _dependentSequences.Value;
-            if (availableSequence >= sequence)
-            {
-                if (typeof(TSequenceBarrierOptions) == typeof(ISequenceBarrierOptions.IsDependentSequencePublished))
-                    return availableSequence;
-
-                return WaitHighestPublishedSequence(sequence, availableSequence);
-            }
-
-            if (typeof(TSequenceBarrierOptions) == typeof(ISequenceBarrierOptions.IsDependentSequencePublished))
-            {
-                return InvokeWaitStrategy(sequence);
-            }
-
-            return InvokeWaitStrategyAndWaitForPublishedSequence(sequence);
-        }
-
-        private SequenceWaitResult WaitHighestPublishedSequence(long sequence, long availableSequence)
-        {
-            const int maxSpinCount = 350;
-
-            var spinCount = 0;
-
-            while (!_sequencer.IsAvailable(sequence))
-            {
-                if (spinCount >= maxSpinCount)
-                {
-                    return sequence - 1;
-                }
-
-                spinCount++;
-            }
-
-            return _sequencer.GetHighestPublishedSequence(sequence, availableSequence);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private SequenceWaitResult InvokeWaitStrategy(long sequence)
-        {
-            return _waitStrategy.WaitFor(sequence, _dependentSequences, _cancellationTokenSource.Token);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private SequenceWaitResult InvokeWaitStrategyAndWaitForPublishedSequence(long sequence)
-        {
-            var waitResult = _waitStrategy.WaitFor(sequence, _dependentSequences, _cancellationTokenSource.Token);
-
-            if (waitResult.UnsafeAvailableSequence >= sequence)
-            {
-                return WaitHighestPublishedSequence(sequence, waitResult.UnsafeAvailableSequence);
-            }
-
-            return waitResult;
-        }
-
-        public void CancelProcessing()
-        {
-            _cancellationTokenSource.Cancel();
-            _waitStrategy.SignalAllWhenBlocking();
         }
     }
 }

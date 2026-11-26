@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Disruptor.Processing;
 using Disruptor.Tests.Support;
 using NUnit.Framework;
@@ -19,7 +20,7 @@ public class ValueEventProcessorTests
         _sequenceBarrier = _ringBuffer.NewBarrier();
     }
 
-    private static IValueEventProcessor<T> CreateEventProcessor<T>(IValueDataProvider<T> dataProvider, SequenceBarrier sequenceBarrier, IValueEventHandler<T> eventHandler)
+    private static IValueEventProcessor<T> CreateEventProcessor<T>(ValueRingBuffer<T> dataProvider, SequenceBarrier sequenceBarrier, IValueEventHandler<T> eventHandler)
         where T : struct
     {
         return EventProcessorFactory.Create(dataProvider, sequenceBarrier, eventHandler);
@@ -213,14 +214,16 @@ public class ValueEventProcessorTests
     {
         var waitStrategy = new BusySpinWaitStrategy();
         var sequencer = new SingleProducerSequencer(8, waitStrategy);
-        var barrier = new SequenceBarrier(sequencer, waitStrategy, new DependentSequenceGroup(new Sequence()));
-        var dp = new ArrayValueDataProvider<StubValueEvent>(sequencer.BufferSize);
+        var barrier = sequencer.NewBarrier(SequenceWaiterOwner.Unknown, new Sequence());
+        var dp = new ValueRingBuffer<StubValueEvent>(() => new StubValueEvent(0), sequencer.BufferSize);
+        var delayedTaskScheduler = new DelayedTaskScheduler();
 
         var h1 = new LifeCycleHandler();
         var p1 = CreateEventProcessor(dp, barrier, h1);
 
+        p1.Start(delayedTaskScheduler);
         p1.Halt();
-        p1.Start();
+        delayedTaskScheduler.StartPendingTasks();
 
         Assert.That(h1.WaitStart(TimeSpan.FromSeconds(2)));
         Assert.That(h1.WaitShutdown(TimeSpan.FromSeconds(2)));

@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Disruptor.Util;
@@ -8,97 +9,80 @@ namespace Disruptor;
 /// Coordination barrier used by event processors for tracking the ring buffer cursor and the sequences of
 /// dependent event processors.
 /// </summary>
-public sealed class SequenceBarrier
+/// <remarks>
+/// <see cref="IDisposable.Dispose"/> should be used to release the sequence barrier, which should only
+/// be required for dynamic event processor removal.
+/// </remarks>
+public sealed class SequenceBarrier : ICancellableBarrier, IDisposable
 {
     private readonly ISequencer _sequencer;
-    private readonly IWaitStrategy _waitStrategy;
+    private readonly ISequenceWaiter _sequenceWaiter;
     private readonly DependentSequenceGroup _dependentSequences;
-    private CancellationTokenSource _cancellationTokenSource;
 
-    public SequenceBarrier(ISequencer sequencer, IWaitStrategy waitStrategy, DependentSequenceGroup dependentSequences)
+    public SequenceBarrier(ISequencer sequencer, ISequenceWaiter sequenceWaiter, DependentSequenceGroup dependentSequences)
     {
         _sequencer = sequencer;
-        _waitStrategy = waitStrategy;
+        _sequenceWaiter = sequenceWaiter;
         _dependentSequences = dependentSequences;
-        _cancellationTokenSource = new CancellationTokenSource();
     }
+
+    internal ISequencer Sequencer => _sequencer;
 
     public DependentSequenceGroup DependentSequences => _dependentSequences;
 
-    public bool IsCancellationRequested => _cancellationTokenSource.IsCancellationRequested;
-
-    public CancellationToken CancellationToken
+    /// <summary>
+    /// Waits until the requested sequence is available using the <see cref="ISequenceWaiter"/>.
+    /// Returns the last available and published sequence, which might be greater than the requested sequence.
+    /// </summary>
+    /// <remarks>
+    /// <p>
+    /// The returned value can be timeout (see <see cref="SequenceWaitResult.IsTimeout"/>
+    /// </p>
+    /// </remarks>
+    public SequenceWaitResult WaitForPublishedSequence(long sequence, CancellationToken cancellationToken = default)
     {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => _cancellationTokenSource.Token;
+        var waitResult = WaitFor(sequence, cancellationToken);
+        return waitResult.IsTimeout ? waitResult : _sequencer.GetHighestPublishedSequence(sequence, waitResult.UnsafeAvailableSequence);
     }
 
-    public void ThrowIfCancellationRequested() => _cancellationTokenSource.Token.ThrowIfCancellationRequested();
-
-    public ISequenceBarrierOptions GetSequencerOptions()
-    {
-        return ISequenceBarrierOptions.Get(_sequencer, _dependentSequences);
-    }
-
+    /// <summary>
+    /// Waits until the requested sequence is available using the <see cref="ISequenceWaiter"/>.
+    /// Returns the last available sequence, which might be greater than the requested sequence.
+    /// </summary>
+    /// <remarks>
+    /// <p>
+    /// The returned value can be timeout (see <see cref="SequenceWaitResult.IsTimeout"/>
+    /// </p>
+    /// <p>
+    /// The return sequence might not be published yet. Use either <see cref="WaitForPublishedSequence"/>
+    /// or a <see cref="IPublishedSequenceReader"/> to ensure the sequence is published.
+    /// </p>
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining | Constants.AggressiveOptimization)]
-    public SequenceWaitResult WaitFor(long sequence)
+    public SequenceWaitResult WaitFor(long sequence, CancellationToken cancellationToken = default)
     {
-        return WaitFor<ISequenceBarrierOptions.None>(sequence);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | Constants.AggressiveOptimization)]
-    public SequenceWaitResult WaitFor<TSequenceBarrierOptions>(long sequence)
-        where TSequenceBarrierOptions : ISequenceBarrierOptions
-    {
-        _cancellationTokenSource.Token.ThrowIfCancellationRequested();
+        cancellationToken.ThrowIfCancellationRequested();
 
         var availableSequence = _dependentSequences.Value;
         if (availableSequence >= sequence)
-        {
-            if (typeof(TSequenceBarrierOptions) == typeof(ISequenceBarrierOptions.IsDependentSequencePublished))
-                return availableSequence;
+            return availableSequence;
 
-            return _sequencer.GetHighestPublishedSequence(sequence, availableSequence);
-        }
-
-        if (typeof(TSequenceBarrierOptions) == typeof(ISequenceBarrierOptions.IsDependentSequencePublished))
-        {
-            return InvokeWaitStrategy(sequence);
-        }
-
-        return InvokeWaitStrategyAndWaitForPublishedSequence(sequence);
+        return InvokeWaitStrategy(sequence, cancellationToken);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private SequenceWaitResult InvokeWaitStrategy(long sequence)
+    private SequenceWaitResult InvokeWaitStrategy(long sequence, CancellationToken cancellationToken)
     {
-        return _waitStrategy.WaitFor(sequence, _dependentSequences, _cancellationTokenSource.Token);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private SequenceWaitResult InvokeWaitStrategyAndWaitForPublishedSequence(long sequence)
-    {
-        var waitResult = _waitStrategy.WaitFor(sequence, _dependentSequences, _cancellationTokenSource.Token);
-
-        if (waitResult.UnsafeAvailableSequence >= sequence)
-        {
-            return _sequencer.GetHighestPublishedSequence(sequence, waitResult.UnsafeAvailableSequence);
-        }
-
-        return waitResult;
-    }
-
-    public void ResetProcessing()
-    {
-        // Not disposing the previous value should be fine because the CancellationTokenSource instance
-        // has no finalizer and no unmanaged resources to release.
-
-        _cancellationTokenSource = new CancellationTokenSource();
+        return _sequenceWaiter.WaitFor(sequence, cancellationToken);
     }
 
     public void CancelProcessing()
     {
-        _cancellationTokenSource.Cancel();
-        _waitStrategy.SignalAllWhenBlocking();
+        _sequenceWaiter.Cancel();
+    }
+
+    public void Dispose()
+    {
+        _sequenceWaiter.Dispose();
     }
 }

@@ -48,7 +48,7 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
         _ringBuffer[claimSequence] = expectedEvent;
         _ringBuffer.Publish(claimSequence);
 
-        var waitResult = _sequenceBarrier.WaitFor(0);
+        var waitResult = _sequenceBarrier.WaitForPublishedSequence(0);
         Assert.That(waitResult, Is.EqualTo(new SequenceWaitResult(0)));
 
         var evt = _ringBuffer[waitResult.UnsafeAvailableSequence];
@@ -62,6 +62,14 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
     {
         Assert.Throws<ArgumentException>(() => _ringBuffer.Next(_ringBuffer.BufferSize + 1));
         Assert.Throws<ArgumentException>(() => _ringBuffer.TryNext(_ringBuffer.BufferSize + 1, out _));
+    }
+
+    [TestCase(0)]
+    [TestCase(-1)]
+    public void ShouldNotClaimLessThanOneEvent(int count)
+    {
+        Assert.Throws<ArgumentException>(() => _ringBuffer.Next(count));
+        Assert.Throws<ArgumentException>(() => _ringBuffer.TryNext(count, out _));
     }
 
     [Test]
@@ -90,7 +98,7 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
         }
 
         var expectedSequence = numEvents - 1;
-        var waitResult = _sequenceBarrier.WaitFor(expectedSequence);
+        var waitResult = _sequenceBarrier.WaitForPublishedSequence(expectedSequence);
         Assert.That(waitResult, Is.EqualTo(new SequenceWaitResult(expectedSequence)));
 
         for (var i = 0; i < numEvents; i++)
@@ -112,7 +120,7 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
         }
 
         var expectedSequence = numEvents + offset - 1;
-        var waitResult = _sequenceBarrier.WaitFor(expectedSequence);
+        var waitResult = _sequenceBarrier.WaitForPublishedSequence(expectedSequence);
         Assert.That(waitResult, Is.EqualTo(new SequenceWaitResult(expectedSequence)));
 
         for (var i = offset; i < numEvents + offset; i++)
@@ -198,7 +206,7 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
         Assert.That(!task.IsCompleted);
 
         // Run the processor, freeing up entries in the ring buffer for the producer to continue and "complete"
-        processor.Run();
+        processor.Start();
 
         // Check producer completes
         Assert.That(task.Wait(TimeSpan.FromSeconds(1)));
@@ -254,7 +262,7 @@ public abstract class ValueRingBufferFixture<T> : IDisposable
         public List<T> Call()
         {
             _barrier.SignalAndWait();
-            _sequenceBarrier.WaitFor(_toWaitForSequence);
+            _sequenceBarrier.WaitForPublishedSequence(_toWaitForSequence);
 
             var events = new List<T>();
             for (var l = _initialSequence; l <= _toWaitForSequence; l++)

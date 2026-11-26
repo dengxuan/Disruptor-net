@@ -126,12 +126,12 @@ public class RingBufferWithAssertingStubTest
             return false;
         }
 
-        public SequenceBarrier NewBarrier(params Sequence[] sequencesToTrack)
+        public SequenceBarrier NewBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
         {
             throw new NotSupportedException();
         }
 
-        public AsyncSequenceBarrier NewAsyncBarrier(params Sequence[] sequencesToTrack)
+        public AsyncSequenceBarrier NewAsyncBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
         {
             throw new NotSupportedException();
         }

@@ -11,11 +11,11 @@ namespace Disruptor.Dsl;
 public class ValueEventHandlerGroup<T>
     where T : struct
 {
-    private readonly IValueDisruptor<T> _disruptor;
+    private readonly ValueTypeDisruptor<T> _disruptor;
     private readonly ConsumerRepository _consumerRepository;
     private readonly Sequence[] _sequences;
 
-    internal ValueEventHandlerGroup(IValueDisruptor<T> disruptor, ConsumerRepository consumerRepository, IEnumerable<Sequence> sequences)
+    internal ValueEventHandlerGroup(ValueTypeDisruptor<T> disruptor, ConsumerRepository consumerRepository, IEnumerable<Sequence> sequences)
     {
         _disruptor = disruptor;
         _consumerRepository = consumerRepository;
@@ -41,7 +41,7 @@ public class ValueEventHandlerGroup<T>
     {
         foreach (var eventProcessor in processors)
         {
-            _consumerRepository.Add(eventProcessor);
+            _consumerRepository.Add(eventProcessor, false);
         }
         return new ValueEventHandlerGroup<T>(_disruptor, _consumerRepository, processors.Select(p => p.Sequence).Concat(_sequences));
     }
@@ -99,5 +99,6 @@ public class ValueEventHandlerGroup<T>
     /// <see cref="IValueEventProcessor{T}"/>s created by the disruptor.
     /// </summary>
     /// <returns>a <see cref="SequenceBarrier"/> including all the processors in this group.</returns>
-    public SequenceBarrier AsSequenceBarrier() => _disruptor.RingBuffer.NewBarrier(_sequences);
+    public SequenceBarrier AsSequenceBarrier()
+        => _disruptor.RingBuffer.NewBarrier(SequenceWaiterOwner.Unknown, _sequences);
 }

@@ -9,8 +9,7 @@ namespace Disruptor;
 /// If the awaited sequence is not available after the configured timeout, the strategy returns <see cref="SequenceWaitResult.Timeout"/>.
 /// </summary>
 /// <remarks>
-/// Using a timeout wait strategy is only useful if your event handler handles timeouts (<see cref="IEventHandler{T}.OnTimeout"/>,
-/// <see cref="IValueEventHandler{T}.OnTimeout"/>, <see cref="IBatchEventHandler{T}.OnTimeout"/> or <see cref="IAsyncBatchEventHandler{T}.OnTimeout"/>).
+/// Using a timeout wait strategy is only useful if your event handler handles timeouts (<see cref="IEventHandler.OnTimeout"/>).
 ///
 /// This strategy can be used when throughput and low-latency are not as important as CPU resources.
 /// </remarks>
@@ -32,25 +31,9 @@ public sealed class TimeoutBlockingWaitStrategy : IWaitStrategy
 
     public bool IsBlockingStrategy => true;
 
-    public SequenceWaitResult WaitFor(long sequence, DependentSequenceGroup dependentSequences, CancellationToken cancellationToken)
+    public ISequenceWaiter NewSequenceWaiter(SequenceWaiterOwner owner, DependentSequenceGroup dependentSequences)
     {
-        var timeout = _timeoutMilliseconds;
-        if (dependentSequences.CursorValue < sequence)
-        {
-            lock (_gate)
-            {
-                while (dependentSequences.CursorValue < sequence)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!Monitor.Wait(_gate, timeout))
-                    {
-                        return SequenceWaitResult.Timeout;
-                    }
-                }
-            }
-        }
-
-        return dependentSequences.AggressiveSpinWaitFor(sequence, cancellationToken);
+        return new SequenceWaiter(_gate, _timeoutMilliseconds, dependentSequences);
     }
 
     public void SignalAllWhenBlocking()
@@ -58,6 +41,42 @@ public sealed class TimeoutBlockingWaitStrategy : IWaitStrategy
         lock (_gate)
         {
             Monitor.PulseAll(_gate);
+        }
+    }
+
+    private class SequenceWaiter(object gate, int timeoutMilliseconds, DependentSequenceGroup dependentSequences) : ISequenceWaiter
+    {
+        public SequenceWaitResult WaitFor(long sequence, CancellationToken cancellationToken)
+        {
+            var timeout = timeoutMilliseconds;
+            if (dependentSequences.CursorValue < sequence)
+            {
+                lock (gate)
+                {
+                    while (dependentSequences.CursorValue < sequence)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!Monitor.Wait(gate, timeout))
+                        {
+                            return SequenceWaitResult.Timeout;
+                        }
+                    }
+                }
+            }
+
+            return dependentSequences.AggressiveSpinWaitFor(sequence, cancellationToken);
+        }
+
+        public void Cancel()
+        {
+            lock (gate)
+            {
+                Monitor.PulseAll(gate);
+            }
+        }
+
+        public void Dispose()
+        {
         }
     }
 }

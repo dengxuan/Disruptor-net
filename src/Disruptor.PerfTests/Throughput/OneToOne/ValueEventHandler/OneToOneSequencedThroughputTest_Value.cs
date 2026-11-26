@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Disruptor.PerfTests.Support;
 using Disruptor.Processing;
 
@@ -33,6 +34,7 @@ namespace Disruptor.PerfTests.Throughput.OneToOne.ValueEventHandler;
 /// </summary>
 public class OneToOneSequencedThroughputTest_Value : IThroughputTest
 {
+    private readonly ProgramOptions _options;
     private const int _bufferSize = 1024 * 64;
     private const long _iterations = 1000L * 1000L * 100L;
 
@@ -43,7 +45,8 @@ public class OneToOneSequencedThroughputTest_Value : IThroughputTest
 
     public OneToOneSequencedThroughputTest_Value(ProgramOptions options)
     {
-        _eventHandler = new AdditionEventHandler();
+        _options = options;
+        _eventHandler = new AdditionEventHandler(options.GetCustomCpu(1));
         _ringBuffer = ValueRingBuffer<PerfValueEvent>.CreateSingleProducer(PerfValueEvent.EventFactory, _bufferSize, options.GetWaitStrategy());
         var sequenceBarrier = _ringBuffer.NewBarrier();
         _eventProcessor = EventProcessorFactory.Create(_ringBuffer, sequenceBarrier, _eventHandler);
@@ -57,8 +60,10 @@ public class OneToOneSequencedThroughputTest_Value : IThroughputTest
         long expectedCount = _eventProcessor.Sequence.Value + _iterations;
 
         _eventHandler.Reset(expectedCount);
-        var processorTask = _eventProcessor.Start();
-        _eventProcessor.WaitUntilStarted(TimeSpan.FromSeconds(5));
+        var startTask = _eventProcessor.Start();
+        startTask.Wait(TimeSpan.FromSeconds(5));
+
+        using var _ = ThreadAffinityUtil.SetThreadAffinity(_options.GetCustomCpu(0), ThreadPriority.Highest);
 
         sessionContext.Start();
 
@@ -74,8 +79,9 @@ public class OneToOneSequencedThroughputTest_Value : IThroughputTest
         _eventHandler.WaitForSequence();
         sessionContext.Stop();
         PerfTestUtil.WaitForEventProcessorSequence(expectedCount, _eventProcessor);
-        _eventProcessor.Halt();
-        processorTask.Wait(2000);
+
+        var shutdownTask = _eventProcessor.Halt();
+        shutdownTask.Wait(2000);
 
         sessionContext.SetBatchData(_eventHandler.BatchesProcessed, _iterations);
 

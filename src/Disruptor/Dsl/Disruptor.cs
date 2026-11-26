@@ -3,31 +3,38 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Disruptor.Processing;
+using Disruptor.Util;
 
 namespace Disruptor.Dsl;
 
 /// <summary>
-/// A DSL-style API for setting up the disruptor pattern around a ring buffer
-/// (aka the Builder pattern).
-///
-/// A simple example of setting up the disruptor with two event handlers that
-/// must process events in order:
-/// <code>var disruptor = new Disruptor{MyEvent}(() => new MyEvent(), 32, TaskScheduler.Default);
-/// var handler1 = new EventHandler1() { ... };
-/// var handler2 = new EventHandler2() { ... };
-/// disruptor.HandleEventsWith(handler1).Then(handler2);
-///
-/// var ringBuffer = disruptor.Start();</code>
+/// Represents a startable component that manages a ring buffer (see <see cref="RingBuffer{T}"/>) and
+/// a graph of consumers (see <see cref="IEventHandler{T}"/>).
 /// </summary>
-/// <typeparam name="T">the type of event used.</typeparam>
-public class Disruptor<T>
+/// <typeparam name="T">the type of the events, which must be a reference type.</typeparam>
+/// <example>
+/// <code>
+/// using var disruptor = new Disruptor&lt;MyEvent&gt;(() => new MyEvent(), 1024);
+///
+/// var handler1 = new EventHandler1();
+/// var handler2 = new EventHandler2();
+/// disruptor.HandleEventsWith(handler1).Then(handler2);
+/// disruptor.Start();
+///
+/// using (var scope = disruptor.PublishEvent())
+/// {
+///     scope.Event().Value = 1;
+/// }
+/// </code>
+/// </example>
+public class Disruptor<T> : IDisposable
     where T : class
 {
     private readonly RingBuffer<T> _ringBuffer;
     private readonly TaskScheduler _taskScheduler;
     private readonly ConsumerRepository _consumerRepository = new();
     private readonly ExceptionHandlerWrapper<T> _exceptionHandler = new();
-    private volatile int _started;
+    private readonly DisruptorState _state = new();
 
     /// <summary>
     /// Create a new Disruptor using <see cref="SequencerFactory.DefaultWaitStrategy"/> and <see cref="SequencerFactory.DefaultProducerType"/>.
@@ -154,20 +161,21 @@ public class Disruptor<T>
     /// <returns>a <see cref="EventHandlerGroup{T}"/> that can be used to chain dependencies.</returns>
     public EventHandlerGroup<T> HandleEventsWith(params IEventProcessor[] processors)
     {
+        return HandleEventsWith(processors, false);
+    }
+
+    private EventHandlerGroup<T> HandleEventsWith(IEventProcessor[] processors, bool owned)
+    {
         foreach (var processor in processors)
         {
-            _consumerRepository.Add(processor);
+            _consumerRepository.Add(processor, owned);
         }
 
-        var sequences = new Sequence[processors.Length];
-        for (int i = 0; i < processors.Length; i++)
-        {
-            sequences[i] = processors[i].Sequence;
-        }
+        var sequences = DisruptorUtil.GetSequencesFor(processors);
 
         _ringBuffer.AddGatingSequences(sequences);
 
-        return new EventHandlerGroup<T>(this, _consumerRepository, DisruptorUtil.GetSequencesFor(processors));
+        return new EventHandlerGroup<T>(this, _consumerRepository, sequences);
     }
 
     /// <summary>
@@ -189,7 +197,7 @@ public class Disruptor<T>
     /// <param name="exceptionHandler">the exception handler to use</param>
     public void SetDefaultExceptionHandler(IExceptionHandler<T> exceptionHandler)
     {
-        CheckNotStarted();
+        _state.ThrowIfStartedOrDisposed();
         _exceptionHandler.SwitchTo(exceptionHandler);
     }
 
@@ -199,6 +207,7 @@ public class Disruptor<T>
     /// </summary>
     /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
     /// <returns>an <see cref="ExceptionHandlerSetting{T}"/> dsl object - intended to be used by chaining the with method call</returns>
+    [Obsolete("Use " + nameof(SetExceptionHandler) + " instead", true)]
     public ExceptionHandlerSetting<T> HandleExceptionsFor(IEventHandler<T> eventHandler)
     {
         return new ExceptionHandlerSetting<T>(eventHandler, _consumerRepository);
@@ -206,13 +215,12 @@ public class Disruptor<T>
 
     /// <summary>
     /// Override the default exception handler for a specific handler.
-    /// <code>disruptorWizard.HandleExceptionsIn(eventHandler).With(exceptionHandler);</code>
     /// </summary>
     /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
-    /// <returns>an <see cref="ExceptionHandlerSetting{T}"/> dsl object - intended to be used by chaining the with method call</returns>
-    public ExceptionHandlerSetting<T> HandleExceptionsFor(IBatchEventHandler<T> eventHandler)
+    /// <param name="exceptionHandler">exceptionHandler the exception handler to use.</param>
+    public void SetExceptionHandler(IEventHandler<T> eventHandler, IExceptionHandler<T> exceptionHandler)
     {
-        return new ExceptionHandlerSetting<T>(eventHandler, _consumerRepository);
+        ((IEventProcessor<T>)_consumerRepository.GetEventProcessorFor(eventHandler)).SetExceptionHandler(exceptionHandler);
     }
 
     /// <summary>
@@ -221,9 +229,42 @@ public class Disruptor<T>
     /// </summary>
     /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
     /// <returns>an <see cref="ExceptionHandlerSetting{T}"/> dsl object - intended to be used by chaining the with method call</returns>
+    [Obsolete("Use " + nameof(SetExceptionHandler) + " instead", true)]
+    public ExceptionHandlerSetting<T> HandleExceptionsFor(IBatchEventHandler<T> eventHandler)
+    {
+        return new ExceptionHandlerSetting<T>(eventHandler, _consumerRepository);
+    }
+
+    /// <summary>
+    /// Override the default exception handler for a specific handler.
+    /// </summary>
+    /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
+    /// <param name="exceptionHandler">exceptionHandler the exception handler to use.</param>
+    public void SetExceptionHandler(IBatchEventHandler<T> eventHandler, IExceptionHandler<T> exceptionHandler)
+    {
+        ((IEventProcessor<T>)_consumerRepository.GetEventProcessorFor(eventHandler)).SetExceptionHandler(exceptionHandler);
+    }
+
+    /// <summary>
+    /// Override the default exception handler for a specific handler.
+    /// <code>disruptorWizard.HandleExceptionsIn(eventHandler).With(exceptionHandler);</code>
+    /// </summary>
+    /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
+    /// <returns>an <see cref="ExceptionHandlerSetting{T}"/> dsl object - intended to be used by chaining the with method call</returns>
+    [Obsolete("Use " + nameof(SetExceptionHandler) + " instead", true)]
     public ExceptionHandlerSetting<T> HandleExceptionsFor(IAsyncBatchEventHandler<T> eventHandler)
     {
         return new ExceptionHandlerSetting<T>(eventHandler, _consumerRepository);
+    }
+
+    /// <summary>
+    /// Override the default exception handler for a specific handler.
+    /// </summary>
+    /// <param name="eventHandler">eventHandler the event handler to set a different exception handler for</param>
+    /// <param name="exceptionHandler">exceptionHandler the exception handler to use.</param>
+    public void SetExceptionHandler(IAsyncBatchEventHandler<T> eventHandler, IExceptionHandler<T> exceptionHandler)
+    {
+        ((IAsyncEventProcessor<T>)_consumerRepository.GetEventProcessorFor(eventHandler)).SetExceptionHandler(exceptionHandler);
     }
 
     /// <summary>
@@ -284,75 +325,93 @@ public class Disruptor<T>
     public RingBuffer<T>.UnpublishedEventBatchScope PublishEvents(int count) => _ringBuffer.PublishEvents(count);
 
     /// <summary>
-    /// Starts the event processors and returns the fully configured ring buffer.
-    ///
-    /// The ring buffer is set up to prevent overwriting any entry that is yet to
-    /// be processed by the slowest event processor.
-    ///
-    /// This method must only be called once after all event processors have been added.
+    /// Starts the disruptor.
     /// </summary>
-    /// <returns>the configured ring buffer</returns>
-    public RingBuffer<T> Start()
+    /// <remarks>
+    /// This method must only be called once after all event processors have been configured.
+    /// </remarks>
+    /// <returns>
+    /// A task that represents the startup of the disruptor.
+    /// The task completes after <c>OnStart</c> is invoked on every handler.
+    /// </returns>
+    public Task Start()
     {
-        CheckOnlyStartedOnce();
-        foreach (var consumerInfo in _consumerRepository)
-        {
-            consumerInfo.Start(_taskScheduler);
-        }
+        _state.Start();
 
-        return _ringBuffer;
+        return _consumerRepository.StartAll(_taskScheduler);
     }
 
     /// <summary>
-    /// Calls <see cref="IEventProcessor.Halt"/> on all of the event processors created via this disruptor.
+    /// Halts the disruptor.
     /// </summary>
-    public void Halt()
+    /// <returns>
+    /// A task that represents the shutdown of the disruptor.
+    /// The task completes after <c>OnShutdown</c> is invoked on every handler.
+    /// </returns>
+    public Task Halt()
     {
-        foreach (var consumerInfo in _consumerRepository)
-        {
-            consumerInfo.Halt();
-        }
+        _state.Halt();
+
+        return _consumerRepository.HaltAll();
     }
 
     /// <summary>
     /// Waits until all events currently in the disruptor have been processed by all event processors
-    /// and then halts the processors.It is critical that publishing to the ring buffer has stopped
+    /// and then halts the disruptor. It is critical that publishing to the ring buffer has stopped
     /// before calling this method, otherwise it may never return.
-    ///
-    /// This method will not await the final termination of the processor threads.
     /// </summary>
-    public void Shutdown()
+    /// <returns>
+    /// A task that represents the shutdown of the disruptor.
+    /// The task completes after <c>OnShutdown</c> is invoked on every handler.
+    /// </returns>
+    public Task Shutdown()
     {
-        try
-        {
-            Shutdown(TimeSpan.FromMilliseconds(-1)); // do not wait
-        }
-        catch (TimeoutException e)
-        {
-            _exceptionHandler.HandleOnShutdownException(e);
-        }
+        return Shutdown(Timeout.Infinite);
     }
 
     /// <summary>
     /// Waits until all events currently in the disruptor have been processed by all event processors
-    /// and then halts the processors.
-    ///
-    /// This method will not await the final termination of the processor threads.
+    /// and then halts the disruptor.
     /// </summary>
     /// <param name="timeout">the amount of time to wait for all events to be processed. <code>TimeSpan.MaxValue</code> will give an infinite timeout</param>
-    /// <exception cref="TimeoutException">if a timeout occurs before shutdown completes.</exception>
-    public void Shutdown(TimeSpan timeout)
+    /// <returns>
+    /// A task that represents the shutdown of the disruptor.
+    /// The task completes after <c>OnShutdown</c> is invoked on every handler.
+    /// </returns>
+    public Task Shutdown(TimeSpan timeout)
     {
-        var timeoutAt = DateTime.UtcNow.Add(timeout);
+        var totalMilliseconds = (long)timeout.TotalMilliseconds;
+        if (totalMilliseconds < -1 || totalMilliseconds > int.MaxValue)
+        {
+            ThrowHelper.ThrowArgumentOutOfRangeException();
+        }
+
+        return Shutdown((int)totalMilliseconds);
+    }
+
+    private Task Shutdown(int millisecondsTimeout)
+    {
+        var timeout = millisecondsTimeout == Timeout.Infinite ? DateTime.MaxValue : DateTime.UtcNow.AddMilliseconds(millisecondsTimeout);
+        var spinWait = new SpinWait();
         while (HasBacklog())
         {
-            if (timeout.Ticks >= 0 && DateTime.UtcNow > timeoutAt)
+            if (DateTime.UtcNow > timeout)
             {
                 throw new TimeoutException();
             }
-            // Busy spin
+
+            spinWait.SpinOnce();
         }
-        Halt();
+
+        return Halt();
+    }
+
+    public void Dispose()
+    {
+        if (!_state.TryDispose())
+            return;
+
+        _consumerRepository.DisposeAll();
     }
 
     /// <summary>
@@ -360,13 +419,11 @@ public class Disruptor<T>
     /// </summary>
     public RingBuffer<T> RingBuffer => _ringBuffer;
 
-    /// <summary>
-    /// Get the value of the cursor indicating the published sequence.
-    /// </summary>
+    /// <inheritdoc cref="ICursored.Cursor"/>.
     public long Cursor => _ringBuffer.Cursor;
 
     /// <summary>
-    /// The capacity of the data structure to hold entries.
+    /// Gets the ring buffer capacity (number of events).
     /// </summary>
     public long BufferSize => _ringBuffer.BufferSize;
 
@@ -393,9 +450,8 @@ public class Disruptor<T>
     public long GetSequenceValueFor(IEventHandler<T> handler) => _consumerRepository.GetSequenceFor(handler).Value;
 
     /// <summary>
-    /// Confirms if all messages have been consumed by all event processors.
+    /// Indicates whether all messages have been consumed by all event processors.
     /// </summary>
-    /// <returns></returns>
     private bool HasBacklog()
     {
         var cursor = _ringBuffer.Cursor;
@@ -403,27 +459,31 @@ public class Disruptor<T>
     }
 
     /// <summary>
-    /// Checks if disruptor has been started.
+    /// Indicates whether the disruptor has been started.
     /// </summary>
-    /// <value>true when start has been called on this instance; otherwise false</value>
-    public bool HasStarted => _started == 1;
+    public bool HasStarted => _state.HasStarted;
+
+    /// <summary>
+    /// Indicates whether the disruptor is running.
+    /// </summary>
+    public bool IsRunning => _state.IsRunning;
 
     internal EventHandlerGroup<T> CreateEventProcessors(Sequence[] barrierSequences, IEventHandler<T>[] eventHandlers)
     {
-        CheckNotStarted();
+        _state.ThrowIfStartedOrDisposed();
 
         var processorSequences = new Sequence[eventHandlers.Length];
-        var barrier = _ringBuffer.NewBarrier(barrierSequences);
 
         for (int i = 0; i < eventHandlers.Length; i++)
         {
             var eventHandler = eventHandlers[i];
+            var barrier = _ringBuffer.NewBarrier(eventHandler, barrierSequences);
 
             var eventProcessor = EventProcessorFactory.Create(_ringBuffer, barrier, eventHandler);
 
             eventProcessor.SetExceptionHandler(_exceptionHandler);
 
-            _consumerRepository.Add(eventProcessor, eventHandler, barrier.DependentSequences);
+            _consumerRepository.AddOwnedProcessor(eventProcessor, eventHandler, barrier.DependentSequences);
             processorSequences[i] = eventProcessor.Sequence;
         }
 
@@ -434,20 +494,20 @@ public class Disruptor<T>
 
     internal EventHandlerGroup<T> CreateEventProcessors(Sequence[] barrierSequences, IBatchEventHandler<T>[] eventHandlers)
     {
-        CheckNotStarted();
+        _state.ThrowIfStartedOrDisposed();
 
         var processorSequences = new Sequence[eventHandlers.Length];
-        var barrier = _ringBuffer.NewBarrier(barrierSequences);
 
         for (int i = 0; i < eventHandlers.Length; i++)
         {
             var eventHandler = eventHandlers[i];
+            var barrier = _ringBuffer.NewBarrier(eventHandler, barrierSequences);
 
             var eventProcessor = EventProcessorFactory.Create(_ringBuffer, barrier, eventHandler);
 
             eventProcessor.SetExceptionHandler(_exceptionHandler);
 
-            _consumerRepository.Add(eventProcessor, eventHandler, barrier.DependentSequences);
+            _consumerRepository.AddOwnedProcessor(eventProcessor, eventHandler, barrier.DependentSequences);
             processorSequences[i] = eventProcessor.Sequence;
         }
 
@@ -458,7 +518,7 @@ public class Disruptor<T>
 
     internal EventHandlerGroup<T> CreateEventProcessors(Sequence[] barrierSequences, IAsyncBatchEventHandler<T>[] eventHandlers)
     {
-        CheckNotStarted();
+        _state.ThrowIfStartedOrDisposed();
 
         var processorSequences = new Sequence[eventHandlers.Length];
 
@@ -466,12 +526,13 @@ public class Disruptor<T>
         {
             var eventHandler = eventHandlers[i];
 
-            var barrier = _ringBuffer.NewAsyncBarrier(barrierSequences);
+            var sequenceWaiterOwner = SequenceWaiterOwner.EventHandler(eventHandler);
+            var barrier = _ringBuffer.NewAsyncBarrier(sequenceWaiterOwner, barrierSequences);
             var eventProcessor = EventProcessorFactory.Create(_ringBuffer, barrier, eventHandler);
 
             eventProcessor.SetExceptionHandler(_exceptionHandler);
 
-            _consumerRepository.Add(eventProcessor, eventHandler, barrier.DependentSequences);
+            _consumerRepository.AddOwnedProcessor(eventProcessor, eventHandler, barrier.DependentSequences);
             processorSequences[i] = eventProcessor.Sequence;
         }
 
@@ -496,18 +557,22 @@ public class Disruptor<T>
 
     internal EventHandlerGroup<T> CreateEventProcessors(Sequence[] barrierSequences, EventProcessorCreator<T>[] processorFactories)
     {
-        var sequenceBarrier = _ringBuffer.NewBarrier(barrierSequences);
-        var eventProcessors = processorFactories.Select(p => p.Invoke(_ringBuffer, sequenceBarrier)).ToArray();
+        var eventProcessors = processorFactories.Select(p => CreateEventProcessor(p)).ToArray();
 
-        return HandleEventsWith(eventProcessors);
+        return HandleEventsWith(eventProcessors, true);
+
+        IEventProcessor CreateEventProcessor(EventProcessorCreator<T> processorFactory)
+        {
+            var sequenceBarrier = _ringBuffer.NewBarrier(SequenceWaiterOwner.Unknown, barrierSequences);
+            return processorFactory.Invoke(_ringBuffer, sequenceBarrier);
+        }
     }
 
     internal EventHandlerGroup<T> CreateWorkerPool(Sequence[] barrierSequences, IWorkHandler<T>[] workHandlers)
     {
-        var sequenceBarrier = _ringBuffer.NewBarrier(barrierSequences);
-        var workerPool = new WorkerPool<T>(_ringBuffer, sequenceBarrier, _exceptionHandler, workHandlers);
+        var workerPool = new WorkerPool<T>(_ringBuffer, barrierSequences, _exceptionHandler, workHandlers);
 
-        _consumerRepository.Add(workerPool, sequenceBarrier.DependentSequences);
+        _consumerRepository.Add(workerPool, workerPool.DependentSequences);
 
         var workerSequences = workerPool.GetWorkerSequences();
 
@@ -516,24 +581,8 @@ public class Disruptor<T>
         return new EventHandlerGroup<T>(this, _consumerRepository, workerSequences);
     }
 
-    private void CheckNotStarted()
-    {
-        if (_started == 1)
-        {
-            throw new InvalidOperationException("All event handlers must be added before calling starts.");
-        }
-    }
-
-    private void CheckOnlyStartedOnce()
-    {
-        if (Interlocked.Exchange(ref _started, 1) != 0)
-        {
-            throw new InvalidOperationException("Disruptor.start() must only be called once.");
-        }
-    }
-
     public override string ToString()
     {
-        return $"Disruptor {{RingBuffer={_ringBuffer}, Started={_started}}}";
+        return $"Disruptor {{RingBuffer={_ringBuffer}, State={_state}}}";
     }
 }

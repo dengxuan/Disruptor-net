@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 
 namespace Disruptor;
 
@@ -13,19 +14,45 @@ namespace Disruptor;
 /// </remarks>
 public sealed class AsyncWaitStrategy : IAsyncWaitStrategy
 {
-    private readonly List<TaskCompletionSource<bool>> _taskCompletionSources = new();
+    private readonly List<SequenceWaiter> _waitList = new();
     private readonly object _gate = new();
     private bool _hasSyncWaiter;
 
     public bool IsBlockingStrategy => true;
 
-    public SequenceWaitResult WaitFor(long sequence, DependentSequenceGroup dependentSequences, CancellationToken cancellationToken)
+    public ISequenceWaiter NewSequenceWaiter(SequenceWaiterOwner owner, DependentSequenceGroup dependentSequences)
     {
+        _hasSyncWaiter = true;
+        return new SequenceWaiter(this, dependentSequences);
+    }
+
+    public IAsyncSequenceWaiter NewAsyncSequenceWaiter(SequenceWaiterOwner owner, DependentSequenceGroup dependentSequences)
+        => new SequenceWaiter(this, dependentSequences);
+
+    public void SignalAllWhenBlocking()
+    {
+        lock (_gate)
+        {
+            if (_hasSyncWaiter)
+            {
+                Monitor.PulseAll(_gate);
+            }
+
+            foreach (var waiter in _waitList)
+            {
+                waiter.Signal();
+            }
+            _waitList.Clear();
+        }
+    }
+
+    private SequenceWaitResult WaitFor(SequenceWaiter waiter, long sequence, CancellationToken cancellationToken)
+    {
+        var dependentSequences = waiter.DependentSequences;
         if (dependentSequences.CursorValue < sequence)
         {
             lock (_gate)
             {
-                _hasSyncWaiter = true;
                 while (dependentSequences.CursorValue < sequence)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -37,53 +64,89 @@ public sealed class AsyncWaitStrategy : IAsyncWaitStrategy
         return dependentSequences.AggressiveSpinWaitFor(sequence, cancellationToken);
     }
 
-    public void SignalAllWhenBlocking()
+    private ValueTask<SequenceWaitResult> WaitForAsync(SequenceWaiter waiter, long sequence, CancellationToken cancellationToken)
     {
-        lock (_gate)
+        if (waiter.CursorValue < sequence)
         {
-            if (_hasSyncWaiter)
+            lock (_gate)
             {
-                Monitor.PulseAll(_gate);
-            }
+                if (waiter.CursorValue < sequence)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
 
-            foreach (var completionSource in _taskCompletionSources)
-            {
-                completionSource.TrySetResult(true);
+                    _waitList.Add(waiter);
+
+                    return waiter.Wait(sequence, cancellationToken);
+                }
             }
-            _taskCompletionSources.Clear();
         }
+
+        var availableSequence = waiter.DependentSequences.AggressiveSpinWaitFor(sequence, cancellationToken);
+
+        return new ValueTask<SequenceWaitResult>(availableSequence);
     }
 
-    public async ValueTask<SequenceWaitResult> WaitForAsync(long sequence, DependentSequenceGroup dependentSequences, CancellationToken cancellationToken)
+    private class SequenceWaiter : ISequenceWaiter, IAsyncSequenceWaiter, IValueTaskSource<SequenceWaitResult>
     {
-        while (dependentSequences.CursorValue < sequence)
+        private readonly AsyncWaitStrategy _waitStrategy;
+        private readonly DependentSequenceGroup _dependentSequences;
+        private ManualResetValueTaskSourceCore<bool> _valueTaskSourceCore;
+        private long _sequence;
+        private CancellationToken _cancellationToken;
+
+        public SequenceWaiter(AsyncWaitStrategy waitStrategy, DependentSequenceGroup dependentSequences)
         {
-            await WaitForAsyncImpl(sequence, dependentSequences, cancellationToken).ConfigureAwait(false);
+            _waitStrategy = waitStrategy;
+            _dependentSequences = dependentSequences;
+            _valueTaskSourceCore = new() { RunContinuationsAsynchronously = true };
         }
 
-        return dependentSequences.AggressiveSpinWaitFor(sequence, cancellationToken);
-    }
+        public DependentSequenceGroup DependentSequences => _dependentSequences;
 
-    private async ValueTask WaitForAsyncImpl(long sequence, DependentSequenceGroup dependentSequences, CancellationToken cancellationToken)
-    {
-        TaskCompletionSource<bool> tcs;
+        public SequenceWaitResult WaitFor(long sequence, CancellationToken cancellationToken)
+            => _waitStrategy.WaitFor(this, sequence, cancellationToken);
 
-        lock (_gate)
+        public ValueTask<SequenceWaitResult> WaitForAsync(long sequence, CancellationToken cancellationToken)
+            => _waitStrategy.WaitForAsync(this, sequence, cancellationToken);
+
+        public void Cancel()
+            => _waitStrategy.SignalAllWhenBlocking();
+
+        public void Dispose()
         {
-            if (dependentSequences.CursorValue >= sequence)
-            {
-                return;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _taskCompletionSources.Add(tcs);
         }
 
-        // Using cancellationToken in the await is not required because SignalAllWhenBlocking is always invoked by
-        // the sequencer barrier after cancellation.
+        public long CursorValue => _dependentSequences.CursorValue;
 
-        await tcs.Task.ConfigureAwait(false);
+        public void Signal()
+        {
+            _valueTaskSourceCore.SetResult(true);
+        }
+
+        public ValueTask<SequenceWaitResult> Wait(long sequence, CancellationToken cancellationToken)
+        {
+            _valueTaskSourceCore.Reset();
+            _sequence = sequence;
+            _cancellationToken = cancellationToken;
+
+            return new ValueTask<SequenceWaitResult>(this, _valueTaskSourceCore.Version);
+        }
+
+        public SequenceWaitResult GetResult(short token)
+        {
+            _valueTaskSourceCore.GetResult(token);
+
+            return _dependentSequences.AggressiveSpinWaitFor(_sequence, _cancellationToken);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+        {
+            return _valueTaskSourceCore.GetStatus(token);
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            _valueTaskSourceCore.OnCompleted(continuation, state, token, flags);
+        }
     }
 }

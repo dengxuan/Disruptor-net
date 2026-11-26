@@ -16,35 +16,36 @@ namespace Disruptor.Processing;
 /// using <see cref="Disruptor{T}.HandleEventsWith(IBatchEventHandler{T}[])"/>.
 /// </remarks>
 /// <typeparam name="T">the type of event used.</typeparam>
-/// <typeparam name="TDataProvider">the type of the <see cref="IDataProvider{T}"/> used.</typeparam>
-/// <typeparam name="TSequenceBarrierOptions">the type of the <see cref="ISequenceBarrierOptions"/> used.</typeparam>
+/// <typeparam name="TPublishedSequenceReader">the type of the <see cref="IPublishedSequenceReader"/> used.</typeparam>
 /// <typeparam name="TEventHandler">the type of the <see cref="IBatchEventHandler{T}"/> used.</typeparam>
 /// <typeparam name="TBatchSizeLimiter">the type of the <see cref="IBatchSizeLimiter"/> used.</typeparam>
-public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHandler, TBatchSizeLimiter> : IAsyncEventProcessor<T>
+public class AsyncBatchEventProcessor<T, TPublishedSequenceReader, TEventHandler, TBatchSizeLimiter> : IAsyncEventProcessor<T>
     where T : class
-    where TDataProvider : IDataProvider<T>
-    where TSequenceBarrierOptions : ISequenceBarrierOptions
+    where TPublishedSequenceReader : IPublishedSequenceReader
     where TEventHandler : IAsyncBatchEventHandler<T>
     where TBatchSizeLimiter : IBatchSizeLimiter
 {
+    private readonly RingBuffer<T> _dataProvider;
+    private readonly AsyncSequenceBarrier _sequenceBarrier;
+
     // ReSharper disable FieldCanBeMadeReadOnly.Local (performance: the runtime type will be a struct)
-    private TDataProvider _dataProvider;
-    private AsyncSequenceBarrier _sequenceBarrier;
+    private TPublishedSequenceReader _publishedSequenceReader;
     private TEventHandler _eventHandler;
     private TBatchSizeLimiter _batchSizeLimiter;
     // ReSharper restore FieldCanBeMadeReadOnly.Local
 
     private readonly Sequence _sequence = new();
-    private readonly ManualResetEventSlim _started = new();
+    private readonly EventProcessorState _state;
     private IExceptionHandler<T> _exceptionHandler = new FatalExceptionHandler<T>();
-    private volatile int _runState = ProcessorRunStates.Idle;
 
-    public AsyncBatchEventProcessor(TDataProvider dataProvider, AsyncSequenceBarrier sequenceBarrier, TEventHandler eventHandler, TBatchSizeLimiter batchSizeLimiter)
+    public AsyncBatchEventProcessor(RingBuffer<T> dataProvider, AsyncSequenceBarrier sequenceBarrier, TPublishedSequenceReader publishedSequenceReader, TEventHandler eventHandler, TBatchSizeLimiter batchSizeLimiter)
     {
         _dataProvider = dataProvider;
         _sequenceBarrier = sequenceBarrier;
+        _publishedSequenceReader = publishedSequenceReader;
         _eventHandler = eventHandler;
         _batchSizeLimiter = batchSizeLimiter;
+        _state = new EventProcessorState(sequenceBarrier, restartable: true);
 
         if (eventHandler is IEventProcessorSequenceAware sequenceAware)
             sequenceAware.SetSequenceCallback(_sequence);
@@ -54,14 +55,18 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
     public Sequence Sequence => _sequence;
 
     /// <inheritdoc/>
-    public void Halt()
+    public Task Halt()
     {
-        _runState = ProcessorRunStates.Halted;
-        _sequenceBarrier.CancelProcessing();
+        return _state.Halt();
+    }
+
+    public void Dispose()
+    {
+        _state.Dispose();
     }
 
     /// <inheritdoc/>
-    public bool IsRunning => _runState != ProcessorRunStates.Idle;
+    public bool IsRunning => _state.IsRunning;
 
     /// <inheritdoc/>
     public void SetExceptionHandler(IExceptionHandler<T> exceptionHandler)
@@ -70,59 +75,30 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
     }
 
     /// <inheritdoc/>
-    public void WaitUntilStarted(TimeSpan timeout)
+    public Task Start(TaskScheduler taskScheduler)
     {
-        _started.Wait(timeout);
+        var runState = _state.Start();
+
+        Task.Factory.StartNew(async () => await RunAsync(runState), CancellationToken.None, TaskCreationOptions.None, taskScheduler);
+
+        return runState.StartTask;
     }
 
-    /// <inheritdoc/>
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    private async Task RunAsync(EventProcessorState.RunState runState)
     {
-        return Task.Factory.StartNew(async () => await RunAsync(), CancellationToken.None, TaskCreationOptions.None, taskScheduler).Unwrap();
-    }
-
-    /// <inheritdoc/>
-    /// <remarks>
-    /// It is ok to have another thread rerun this method after a halt().
-    /// </remarks>
-    /// <exception cref="InvalidOperationException">if this object instance is already running in a thread</exception>
-    public async Task RunAsync()
-    {
-#pragma warning disable 420
-        var previousRunning = Interlocked.CompareExchange(ref _runState, ProcessorRunStates.Running, ProcessorRunStates.Idle);
-#pragma warning restore 420
-
-        if (previousRunning == ProcessorRunStates.Running)
+        NotifyStart(runState);
+        try
         {
-            throw new InvalidOperationException("Thread is already running");
+            await ProcessEvents(runState.CancellationToken).ConfigureAwait(false);
         }
-
-        if (previousRunning == ProcessorRunStates.Idle)
+        finally
         {
-            _sequenceBarrier.ResetProcessing();
-
-            NotifyStart();
-            try
-            {
-                if (_runState == ProcessorRunStates.Running)
-                {
-                    await ProcessEvents().ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                NotifyShutdown();
-                _runState = ProcessorRunStates.Idle;
-            }
-        }
-        else
-        {
-            EarlyExit();
+            NotifyShutdown(runState);
         }
     }
 
     [MethodImpl(Constants.AggressiveOptimization)]
-    private async Task ProcessEvents()
+    private async Task ProcessEvents(CancellationToken cancellationToken)
     {
         var nextSequence = _sequence.Value + 1L;
         var availableSequence = _sequence.Value;
@@ -131,14 +107,16 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
         {
             try
             {
-                var waitResult = await _sequenceBarrier.WaitForAsync<TSequenceBarrierOptions>(nextSequence).ConfigureAwait(false);
+                var waitResult = await _sequenceBarrier.WaitForAsync(nextSequence, cancellationToken).ConfigureAwait(false);
                 if (waitResult.IsTimeout)
                 {
                     NotifyTimeout();
                     continue;
                 }
 
-                availableSequence = _batchSizeLimiter.ApplyMaxBatchSize(waitResult.UnsafeAvailableSequence, nextSequence);
+                var publishedSequence = _publishedSequenceReader.GetHighestPublishedSequence(nextSequence, waitResult.UnsafeAvailableSequence);
+                availableSequence = _batchSizeLimiter.ApplyMaxBatchSize(publishedSequence, nextSequence);
+
                 if (availableSequence >= nextSequence)
                 {
                     var batch = _dataProvider.GetBatch(nextSequence, availableSequence);
@@ -148,12 +126,9 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
 
                 _sequence.SetValue(nextSequence - 1);
             }
-            catch (OperationCanceledException) when (_sequenceBarrier.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                if (_runState != ProcessorRunStates.Running)
-                {
-                    break;
-                }
+                break;
             }
             catch (Exception ex)
             {
@@ -166,12 +141,6 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
                 }
             }
         }
-    }
-
-    private void EarlyExit()
-    {
-        NotifyStart();
-        NotifyShutdown();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -190,7 +159,8 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
     /// <summary>
     /// Notifies the EventHandler when this processor is starting up
     /// </summary>
-    private void NotifyStart()
+    /// <param name="runState"></param>
+    private void NotifyStart(EventProcessorState.RunState runState)
     {
         try
         {
@@ -201,13 +171,14 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
             _exceptionHandler.HandleOnStartException(e);
         }
 
-        _started.Set();
+        runState.OnStarted();
     }
 
     /// <summary>
     /// Notifies the EventHandler immediately prior to this processor shutting down
     /// </summary>
-    private void NotifyShutdown()
+    /// <param name="runState"></param>
+    private void NotifyShutdown(EventProcessorState.RunState runState)
     {
         try
         {
@@ -218,6 +189,6 @@ public class AsyncBatchEventProcessor<T, TDataProvider, TSequenceBarrierOptions,
             _exceptionHandler.HandleOnShutdownException(e);
         }
 
-        _started.Reset();
+        runState.OnShutdown();
     }
 }

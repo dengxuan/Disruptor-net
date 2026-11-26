@@ -8,42 +8,41 @@ namespace Disruptor.Tests.Support;
 
 public class TestEventProcessor : IEventProcessor
 {
-    private readonly ManualResetEventSlim _runEvent = new();
-    private readonly SequenceBarrier _sequenceBarrier;
-    private volatile int _running;
+    private readonly EventProcessorState _state;
 
     public TestEventProcessor(SequenceBarrier sequenceBarrier)
     {
-        _sequenceBarrier = sequenceBarrier;
+        _state = new(sequenceBarrier, restartable: true);
+        SequenceBarrier = sequenceBarrier;
     }
 
+    public SequenceBarrier SequenceBarrier { get; }
     public Sequence Sequence { get; } = new();
 
-    public void WaitUntilStarted(TimeSpan timeout)
+    public bool IsRunning => _state.IsRunning;
+
+    public Task Halt()
     {
-        _runEvent.Wait();
+        return _state.Halt();
     }
 
-    public bool IsRunning => _running != 0;
-
-    public void Halt()
+    public void Dispose()
     {
-        _running = 0;
-        _runEvent.Reset();
+        _state.Dispose();
     }
 
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    public Task Start(TaskScheduler taskScheduler)
     {
-        return taskScheduler.ScheduleAndStart(Run, taskCreationOptions);
+        var runState = _state.Start();
+        taskScheduler.StartLongRunningTask(() => Run(runState));
+        return runState.StartTask;
     }
 
-    public void Run()
+    private void Run(EventProcessorState.RunState runState)
     {
-        if (Interlocked.Exchange(ref _running, 1) != 0)
-            throw new InvalidOperationException("Already running");
-
-        _runEvent.Set();
-        _sequenceBarrier.WaitFor(0L);
+        runState.OnStarted();
+        SequenceBarrier.WaitForPublishedSequence(0L);
         Sequence.SetValue(Sequence.Value + 1);
+        runState.OnShutdown();
     }
 }

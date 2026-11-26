@@ -1,3 +1,5 @@
+using Disruptor.Processing;
+
 namespace Disruptor;
 
 public interface IValueRingBuffer<T> : ICursored, ISequenced, IValueDataProvider<T>
@@ -7,5 +9,6 @@ public interface IValueRingBuffer<T> : ICursored, ISequenced, IValueDataProvider
     bool RemoveGatingSequence(Sequence sequence);
     long GetMinimumGatingSequence();
 
-    SequenceBarrier NewBarrier(params Sequence[] sequencesToTrack);
+    SequenceBarrier NewBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack);
+    IValueEventProcessor<T> CreateEventProcessor(SequenceBarrier barrier, IValueEventHandler<T> eventHandler);
 }

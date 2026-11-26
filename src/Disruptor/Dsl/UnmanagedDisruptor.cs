@@ -1,15 +1,33 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Disruptor.Processing;
 
 namespace Disruptor.Dsl;
 
 /// <summary>
-/// A DSL-style API for setting up the disruptor pattern around a ring buffer
-/// (aka the Builder pattern).
+/// Represents a startable component that manages a ring buffer (see <see cref="UnmanagedRingBuffer{T}"/>) and
+/// a graph of consumers (see <see cref="IValueEventHandler{T}"/>). The disruptor does not own the underlying
+/// ring buffer memory; it operates on a buffer provided via an <see cref="IntPtr"/>, which can point to unmanaged
+/// memory.
 /// </summary>
-/// <typeparam name="T">the type of event used.</typeparam>
-public class UnmanagedDisruptor<T> : ValueDisruptor<T, UnmanagedRingBuffer<T>>
+/// <typeparam name="T">the type of the events, which must be an unmanaged value type.</typeparam>
+/// <example>
+/// <code>
+/// using var disruptor = new UnmanagedDisruptor&lt;MyEvent&gt;(() => new MyEvent(), 1024);
+///
+/// var handler1 = new EventHandler1();
+/// var handler2 = new EventHandler2();
+/// disruptor.HandleEventsWith(handler1).Then(handler2);
+/// disruptor.Start();
+///
+/// using (var scope = disruptor.PublishEvent())
+/// {
+///     scope.Event().Value = 1;
+/// }
+/// </code>
+/// </example>
+public class UnmanagedDisruptor<T> : ValueTypeDisruptor<T>
     where T : unmanaged
 {
     /// <summary>
@@ -84,28 +102,34 @@ public class UnmanagedDisruptor<T> : ValueDisruptor<T, UnmanagedRingBuffer<T>>
     /// The <see cref="UnmanagedRingBuffer{T}"/> used by this disruptor. This is useful for creating custom
     /// event processors if the behaviour of <see cref="IValueEventProcessor{T}"/> is not suitable.
     /// </summary>
-    public UnmanagedRingBuffer<T> RingBuffer => _ringBuffer;
+    public new UnmanagedRingBuffer<T> RingBuffer
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            var ringBuffer = base.RingBuffer;
+            return Unsafe.As<IValueRingBuffer<T>, UnmanagedRingBuffer<T>>(ref ringBuffer);
+        }
+    }
+
+    /// <inheritdoc cref="ICursored.Cursor"/>.
+    public long Cursor => RingBuffer.Cursor;
 
     /// <summary>
-    /// Get the value of the cursor indicating the published sequence.
+    /// Gets the ring buffer capacity (number of events).
     /// </summary>
-    public long Cursor => _ringBuffer.Cursor;
-
-    /// <summary>
-    /// The capacity of the data structure to hold entries.
-    /// </summary>
-    public long BufferSize => _ringBuffer.BufferSize;
+    public long BufferSize => RingBuffer.BufferSize;
 
     /// <summary>
     /// Get the event for a given sequence in the RingBuffer.
     /// </summary>
     /// <param name="sequence">sequence for the event</param>
     /// <returns>event for the sequence</returns>
-    public ref T this[long sequence] => ref _ringBuffer[sequence];
+    public ref T this[long sequence] => ref RingBuffer[sequence];
 
     /// <inheritdoc cref="UnmanagedRingBuffer{T}.PublishEvent"/>.
-    public UnmanagedRingBuffer<T>.UnpublishedEventScope PublishEvent() => _ringBuffer.PublishEvent();
+    public UnmanagedRingBuffer<T>.UnpublishedEventScope PublishEvent() => RingBuffer.PublishEvent();
 
     /// <inheritdoc cref="UnmanagedRingBuffer{T}.PublishEvents"/>.
-    public UnmanagedRingBuffer<T>.UnpublishedEventBatchScope PublishEvents(int count) => _ringBuffer.PublishEvents(count);
+    public UnmanagedRingBuffer<T>.UnpublishedEventBatchScope PublishEvents(int count) => RingBuffer.PublishEvents(count);
 }

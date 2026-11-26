@@ -31,18 +31,37 @@ public class ValueDisruptorTests : IDisposable
             delayedEventHandler.StopWaiting();
         }
 
-        _disruptor.Halt();
-        _taskScheduler.JoinAllThreads();
+        _disruptor.Dispose();
+
+        Assert.That(_taskScheduler.JoinAllThreads(1000));
     }
 
     [Test]
     public void ShouldHaveStartedAfterStartCalled()
     {
-        Assert.That(!_disruptor.HasStarted, "Should only be set to started after start is called");
+        Assert.That(!_disruptor.HasStarted, "Should only be set to started after Start is called");
 
         _disruptor.Start();
 
-        Assert.That(_disruptor.HasStarted, "Should be set to started after start is called");
+        Assert.That(_disruptor.HasStarted, "Should be set to started after Start is called");
+
+        _disruptor.Halt();
+
+        Assert.That(_disruptor.HasStarted, "Should be still be started after Halt is called");
+    }
+
+    [Test]
+    public void ShouldBeRunningAfterStartCalled()
+    {
+        Assert.That(!_disruptor.IsRunning, "Should only be set to running after Start is called");
+
+        _disruptor.Start();
+
+        Assert.That(_disruptor.IsRunning, "Should be set to running after Start is called");
+
+        _disruptor.Halt();
+
+        Assert.That(!_disruptor.IsRunning, "Should no longer be running after Halt is called");
     }
 
     [Test]
@@ -219,10 +238,11 @@ public class ValueDisruptorTests : IDisposable
         var sequenceGroup2 = _disruptor.GetDependentSequencesFor(h2)!;
         var sequenceGroup3 = _disruptor.GetDependentSequencesFor(h3)!;
 
-        Assert.That(sequenceGroup1, Is.Not.SameAs(sequenceGroup2));
-        Assert.That(sequenceGroup1.DependsOnCursor, Is.True);
-        Assert.That(sequenceGroup2, Is.SameAs(sequenceGroup3));
+        Assert.That(sequenceGroup1.HasSameDependencies(sequenceGroup2), Is.False);
+        Assert.That(sequenceGroup2.HasSameDependencies(sequenceGroup3), Is.True);
+        Assert.That(sequenceGroup1.DependsOnCursor, Is.True); ;
         Assert.That(sequenceGroup2.DependsOnCursor, Is.False);
+        Assert.That(sequenceGroup3.DependsOnCursor, Is.False);
     }
 
     [Test]
@@ -236,16 +256,18 @@ public class ValueDisruptorTests : IDisposable
 
         _disruptor.GetDependentSequencesFor(h1)!.Tag = "1";
         _disruptor.GetDependentSequencesFor(h2)!.Tag = "2";
+        _disruptor.GetDependentSequencesFor(h3)!.Tag = "3";
 
         Assert.That(_disruptor.GetDependentSequencesFor(h1)!.Tag, Is.EqualTo("1"));
         Assert.That(_disruptor.GetDependentSequencesFor(h2)!.Tag, Is.EqualTo("2"));
-        Assert.That(_disruptor.GetDependentSequencesFor(h3)!.Tag, Is.EqualTo("2"));
+        Assert.That(_disruptor.GetDependentSequencesFor(h3)!.Tag, Is.EqualTo("3"));
     }
 
     [Test]
     public void ShouldCreateEventProcessorGroupForFirstEventProcessors()
     {
-        _taskScheduler.IgnoreExecutions();
+        using var _ = _taskScheduler.SuspendExecutions();
+
         var eventHandler1 = new SleepingEventHandler();
         var eventHandler2 = new SleepingEventHandler();
 
@@ -286,7 +308,7 @@ public class ValueDisruptorTests : IDisposable
     {
         var rb = _disruptor.RingBuffer;
         var b1 = EventProcessorFactory.Create(rb, rb.NewBarrier(), new SleepingEventHandler());
-        var b2 = new ValueEventProcessorCreator<TestValueEvent>((ringBuffer, sequenceBarrier) => EventProcessorFactory.Create(ringBuffer, sequenceBarrier, new SleepingEventHandler()));
+        var b2 = new ValueEventProcessorCreator<TestValueEvent>((ringBuffer, sequenceBarrier) => ringBuffer.CreateEventProcessor(sequenceBarrier, new SleepingEventHandler()));
 
         _disruptor.HandleEventsWith(b1).Then(b2);
 
@@ -387,15 +409,15 @@ public class ValueDisruptorTests : IDisposable
     {
         var delayedEventHandler = CreateDelayedEventHandler();
         _disruptor.HandleEventsWith(delayedEventHandler);
+        _disruptor.Start();
 
-        var ringBuffer = _disruptor.Start();
+        var ringBuffer = _disruptor.RingBuffer;
         delayedEventHandler.AwaitStart();
 
         var stubPublisher = new StubPublisher(ringBuffer);
+        var publisherTask = stubPublisher.Start();
         try
         {
-            stubPublisher.Start();
-
             stubPublisher.AssertProducerReaches(4, true);
 
             delayedEventHandler.ProcessEvent();
@@ -409,11 +431,51 @@ public class ValueDisruptorTests : IDisposable
         finally
         {
             stubPublisher.Halt();
+            while (!publisherTask.Wait(1))
+            {
+                delayedEventHandler.TryProcessEvent();
+            }
         }
     }
 
     [Test]
-    public void ShouldBeAbleToOverrideTheExceptionHandlerForAEventProcessor()
+    public void ShouldBlockProducerUntilAllEventProcessorsHaveAdvancedWithMaxBatchSize()
+    {
+        var delayedEventHandler = CreateDelayedEventHandler(1);
+        _disruptor.HandleEventsWith(delayedEventHandler);
+        _disruptor.Start();
+
+        var ringBuffer = _disruptor.RingBuffer;
+        delayedEventHandler.AwaitStart();
+
+        var stubPublisher = new StubPublisher(ringBuffer);
+        var publisherTask = stubPublisher.Start();
+        try
+        {
+            stubPublisher.AssertProducerReaches(4, true);
+
+            delayedEventHandler.ProcessEvent();
+
+            stubPublisher.AssertProducerReaches(5, true);
+
+            delayedEventHandler.ProcessEvent();
+            delayedEventHandler.ProcessEvent();
+
+            stubPublisher.AssertProducerReaches(7, true);
+        }
+        finally
+        {
+            stubPublisher.Halt();
+            while (!publisherTask.Wait(1))
+            {
+                delayedEventHandler.TryProcessEvent();
+            }
+        }
+    }
+
+    [Test]
+    [Obsolete("Target method is obsolete")]
+    public void ShouldBeAbleToOverrideTheExceptionHandlerForAEventProcessorV1()
     {
         var testException = new Exception();
         var eventHandler = new ExceptionThrowingEventHandler(testException);
@@ -429,9 +491,26 @@ public class ValueDisruptorTests : IDisposable
     }
 
     [Test]
+    public void ShouldBeAbleToOverrideTheExceptionHandlerForAEventProcessorV2()
+    {
+        var testException = new Exception();
+        var eventHandler = new ExceptionThrowingEventHandler(testException);
+        _disruptor.HandleEventsWith(eventHandler);
+
+        var reference = new AtomicReference<Exception>();
+        var exceptionHandler = new StubExceptionHandler(reference);
+        _disruptor.SetExceptionHandler(eventHandler, exceptionHandler);
+
+        PublishEvent();
+
+        WaitFor(reference);
+    }
+
+    [Test]
     public void ShouldThrowExceptionWhenAddingEventProcessorsAfterTheProducerBarrierHasBeenCreated()
     {
-        _taskScheduler.IgnoreExecutions();
+        using var _ = _taskScheduler.SuspendExecutions();
+
         _disruptor.HandleEventsWith(new SleepingEventHandler());
         _disruptor.Start();
 
@@ -441,7 +520,8 @@ public class ValueDisruptorTests : IDisposable
     [Test]
     public void ShouldThrowExceptionIfStartIsCalledTwice()
     {
-        _taskScheduler.IgnoreExecutions();
+        using var _ = _taskScheduler.SuspendExecutions();
+
         _disruptor.HandleEventsWith(new SleepingEventHandler());
         _disruptor.Start();
 
@@ -590,7 +670,7 @@ public class ValueDisruptorTests : IDisposable
         _disruptor.HandleEventsWith((ringBuffer, sequenceBarrier) =>
         {
             Assert.That(sequenceBarrier.DependentSequences.DependsOnCursor, "Should depend on cursor");
-            return EventProcessorFactory.Create(ringBuffer, sequenceBarrier, eventHandler);
+            return ringBuffer.CreateEventProcessor(sequenceBarrier, eventHandler);
         });
 
         EnsureTwoEventsProcessedAccordingToDependencies(countDownLatch);
@@ -607,10 +687,81 @@ public class ValueDisruptorTests : IDisposable
         {
             Assert.That(!sequenceBarrier.DependentSequences.DependsOnCursor, "Should not depend on cursor");
             Assert.That(sequenceBarrier.DependentSequences.DependentSequenceCount, Is.EqualTo(1), "Should have had a barrier sequence");
-            return EventProcessorFactory.Create(ringBuffer, sequenceBarrier, eventHandler);
+            return ringBuffer.CreateEventProcessor(sequenceBarrier, eventHandler);
         });
 
         EnsureTwoEventsProcessedAccordingToDependencies(countDownLatch, delayedEventHandler);
+    }
+
+    [Test]
+    public void ShouldCreateDedicatedSequenceBarriersForCustomEventProcessors()
+    {
+        TestEventProcessor? s1 = null;
+        TestEventProcessor? s2 = null;
+
+        _disruptor.HandleEventsWith(
+            (_, sb) => s1 = new TestEventProcessor(sb),
+            (_, sb) => s2 = new TestEventProcessor(sb)
+        );
+
+        Assert.That(s1, Is.Not.Null);
+        Assert.That(s2, Is.Not.Null);
+        Assert.That(s1!.SequenceBarrier, Is.Not.SameAs(s2!.SequenceBarrier));
+    }
+
+
+    [Test]
+    public void ShouldWaitForHandlerStartBeforeCompletingStartTask()
+    {
+        var startSignal1 = new ManualResetEventSlim();
+        var startSignal2 = new ManualResetEventSlim();
+        var handler1 = new TestValueEventHandler<TestValueEvent> { OnStartAction = () => startSignal1.Wait() };
+        var handler2 = new TestValueEventHandler<TestValueEvent> { OnStartAction = () => startSignal2.Wait() };
+        _disruptor.HandleEventsWith(handler1, handler2);
+
+        var startTask = _disruptor.Start();
+        Assert.That(startTask.Wait(50), Is.False);
+
+        startSignal1.Set();
+        Assert.That(startTask.Wait(50), Is.False);
+
+        startSignal2.Set();
+        Assert.That(startTask.Wait(500), Is.True);
+    }
+
+    [Test]
+    public void ShouldWaitForHandlerShutdownBeforeCompletingHaltTask()
+    {
+        var shutdownSignal1 = new ManualResetEventSlim();
+        var shutdownSignal2 = new ManualResetEventSlim();
+        var handler1 = new TestValueEventHandler<TestValueEvent> { OnShutdownAction = () => shutdownSignal1.Wait() };
+        var handler2 = new TestValueEventHandler<TestValueEvent> { OnShutdownAction = () => shutdownSignal2.Wait() };
+        _disruptor.HandleEventsWith(handler1, handler2);
+
+        _disruptor.Start().Wait();
+
+        var haltTask = _disruptor.Halt();
+        Assert.That(haltTask.Wait(50), Is.False);
+
+        shutdownSignal1.Set();
+        Assert.That(haltTask.Wait(50), Is.False);
+
+        shutdownSignal2.Set();
+        Assert.That(haltTask.Wait(500), Is.True);
+    }
+
+    [Test]
+    public void ShouldHaltOnDispose()
+    {
+        _disruptor.HandleEventsWith(new TestValueEventHandler<TestValueEvent>());
+        _disruptor.Start();
+
+        Assert.That(_disruptor.IsRunning);
+
+        _disruptor.Dispose();
+
+        Assert.That(!_disruptor.IsRunning);
+        Assert.That(_taskScheduler.JoinAllThreads(500));
     }
 
     private void EnsureTwoEventsProcessedAccordingToDependencies(CountdownEvent countDownLatch, params DelayedEventHandler[] dependencies)
@@ -654,9 +805,9 @@ public class ValueDisruptorTests : IDisposable
         }
     }
 
-    private DelayedEventHandler CreateDelayedEventHandler()
+    private DelayedEventHandler CreateDelayedEventHandler(int? maxBatchSize = null)
     {
-        var delayedEventHandler = new DelayedEventHandler();
+        var delayedEventHandler = new DelayedEventHandler { MaxBatchSize = maxBatchSize };
         _delayedEventHandlers.Add(delayedEventHandler);
         return delayedEventHandler;
     }

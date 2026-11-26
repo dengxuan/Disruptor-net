@@ -16,39 +16,38 @@ namespace Disruptor.Processing;
 /// using <see cref="Disruptor{T}.HandleEventsWith(IEventHandler{T}[])"/>.
 /// </remarks>
 /// <typeparam name="T">the type of event used.</typeparam>
-/// <typeparam name="TDataProvider">the type of the <see cref="IDataProvider{T}"/> used.</typeparam>
-/// <typeparam name="TSequenceBarrierOptions">the type of the <see cref="ISequenceBarrierOptions"/> used.</typeparam>
+/// <typeparam name="TPublishedSequenceReader">the type of the <see cref="IPublishedSequenceReader"/> used.</typeparam>
 /// <typeparam name="TEventHandler">the type of the <see cref="IEventHandler{T}"/> used.</typeparam>
 /// <typeparam name="TOnBatchStartEvaluator">the type of the <see cref="IOnBatchStartEvaluator"/> used.</typeparam>
 /// <typeparam name="TBatchSizeLimiter">the type of the <see cref="IBatchSizeLimiter"/> used.</typeparam>
-public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHandler, TOnBatchStartEvaluator, TBatchSizeLimiter> : IEventProcessor<T>
+public class EventProcessor<T, TPublishedSequenceReader, TEventHandler, TOnBatchStartEvaluator, TBatchSizeLimiter> : IEventProcessor<T>
     where T : class
-    where TDataProvider : IDataProvider<T>
-    where TSequenceBarrierOptions : ISequenceBarrierOptions
+    where TPublishedSequenceReader : IPublishedSequenceReader
     where TEventHandler : IEventHandler<T>
     where TOnBatchStartEvaluator : IOnBatchStartEvaluator
     where TBatchSizeLimiter : IBatchSizeLimiter
 {
+    private readonly RingBuffer<T> _dataProvider;
+    private readonly SequenceBarrier _sequenceBarrier;
     // ReSharper disable FieldCanBeMadeReadOnly.Local (performance: the runtime type will be a struct)
-    private TDataProvider _dataProvider;
-    private SequenceBarrier _sequenceBarrier;
+    private TPublishedSequenceReader _publishedSequenceReader;
     private TEventHandler _eventHandler;
     private TOnBatchStartEvaluator _onBatchStartEvaluator;
     private TBatchSizeLimiter _batchSizeLimiter;
     // ReSharper restore FieldCanBeMadeReadOnly.Local
-
     private readonly Sequence _sequence = new();
-    private readonly ManualResetEventSlim _started = new();
+    private readonly EventProcessorState _state;
     private IExceptionHandler<T> _exceptionHandler = new FatalExceptionHandler<T>();
-    private volatile int _runState = ProcessorRunStates.Idle;
 
-    public EventProcessor(TDataProvider dataProvider, SequenceBarrier sequenceBarrier, TEventHandler eventHandler, TOnBatchStartEvaluator onBatchStartEvaluator, TBatchSizeLimiter batchSizeLimiter)
+    public EventProcessor(RingBuffer<T> dataProvider, SequenceBarrier sequenceBarrier, TPublishedSequenceReader publishedSequenceReader, TEventHandler eventHandler, TOnBatchStartEvaluator onBatchStartEvaluator, TBatchSizeLimiter batchSizeLimiter)
     {
         _dataProvider = dataProvider;
         _sequenceBarrier = sequenceBarrier;
+        _publishedSequenceReader = publishedSequenceReader;
         _eventHandler = eventHandler;
         _onBatchStartEvaluator = onBatchStartEvaluator;
         _batchSizeLimiter = batchSizeLimiter;
+        _state = new EventProcessorState(sequenceBarrier, restartable: true);
 
         if (eventHandler is IEventProcessorSequenceAware sequenceAware)
             sequenceAware.SetSequenceCallback(_sequence);
@@ -58,14 +57,18 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
     public Sequence Sequence => _sequence;
 
     /// <inheritdoc/>
-    public void Halt()
+    public Task Halt()
     {
-        _runState = ProcessorRunStates.Halted;
-        _sequenceBarrier.CancelProcessing();
+        return _state.Halt();
+    }
+
+    public void Dispose()
+    {
+        _state.Dispose();
     }
 
     /// <inheritdoc/>
-    public bool IsRunning => _runState != ProcessorRunStates.Idle;
+    public bool IsRunning => _state.IsRunning;
 
     /// <inheritdoc/>
     public void SetExceptionHandler(IExceptionHandler<T> exceptionHandler)
@@ -74,59 +77,29 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
     }
 
     /// <inheritdoc/>
-    public void WaitUntilStarted(TimeSpan timeout)
+    public Task Start(TaskScheduler taskScheduler)
     {
-        _started.Wait(timeout);
+        var runState = _state.Start();
+        taskScheduler.StartLongRunningTask(() => Run(runState));
+
+        return runState.StartTask;
     }
 
-    /// <inheritdoc/>
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    private void Run(EventProcessorState.RunState runState)
     {
-        return taskScheduler.ScheduleAndStart(Run, taskCreationOptions);
-    }
-
-    /// <inheritdoc/>
-    /// <remarks>
-    /// It is ok to have another thread rerun this method after a halt().
-    /// </remarks>
-    /// <exception cref="InvalidOperationException">if this object instance is already running in a thread</exception>
-    public void Run()
-    {
-#pragma warning disable 420
-        var previousRunning = Interlocked.CompareExchange(ref _runState, ProcessorRunStates.Running, ProcessorRunStates.Idle);
-#pragma warning restore 420
-
-        if (previousRunning == ProcessorRunStates.Running)
+        NotifyStart(runState);
+        try
         {
-            throw new InvalidOperationException("Thread is already running");
+            ProcessEvents(runState.CancellationToken);
         }
-
-        if (previousRunning == ProcessorRunStates.Idle)
+        finally
         {
-            _sequenceBarrier.ResetProcessing();
-
-            NotifyStart();
-            try
-            {
-                if (_runState == ProcessorRunStates.Running)
-                {
-                    ProcessEvents();
-                }
-            }
-            finally
-            {
-                NotifyShutdown();
-                _runState = ProcessorRunStates.Idle;
-            }
-        }
-        else
-        {
-            EarlyExit();
+            NotifyShutdown(runState);
         }
     }
 
     [MethodImpl(Constants.AggressiveOptimization)]
-    private void ProcessEvents()
+    private void ProcessEvents(CancellationToken cancellationToken)
     {
         var nextSequence = _sequence.Value + 1L;
 
@@ -134,14 +107,15 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
         {
             try
             {
-                var waitResult = _sequenceBarrier.WaitFor<TSequenceBarrierOptions>(nextSequence);
+                var waitResult = _sequenceBarrier.WaitFor(nextSequence, cancellationToken);
                 if (waitResult.IsTimeout)
                 {
                     NotifyTimeout();
                     continue;
                 }
 
-                var availableSequence = _batchSizeLimiter.ApplyMaxBatchSize(waitResult.UnsafeAvailableSequence, nextSequence);
+                var publishedSequence = _publishedSequenceReader.GetHighestPublishedSequence(nextSequence, waitResult.UnsafeAvailableSequence);
+                var availableSequence = _batchSizeLimiter.ApplyMaxBatchSize(publishedSequence, nextSequence);
 
                 if (_onBatchStartEvaluator.ShouldInvokeOnBatchStart(availableSequence, nextSequence))
                     _eventHandler.OnBatchStart(availableSequence - nextSequence + 1);
@@ -155,12 +129,9 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
 
                 _sequence.SetValue(availableSequence);
             }
-            catch (OperationCanceledException) when (_sequenceBarrier.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                if (_runState != ProcessorRunStates.Running)
-                {
-                    break;
-                }
+                break;
             }
             catch (Exception ex)
             {
@@ -170,12 +141,6 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
                 nextSequence++;
             }
         }
-    }
-
-    private void EarlyExit()
-    {
-        NotifyStart();
-        NotifyShutdown();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -194,7 +159,8 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
     /// <summary>
     /// Notifies the EventHandler when this processor is starting up
     /// </summary>
-    private void NotifyStart()
+    /// <param name="runState"></param>
+    private void NotifyStart(EventProcessorState.RunState runState)
     {
         try
         {
@@ -205,13 +171,14 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
             _exceptionHandler.HandleOnStartException(e);
         }
 
-        _started.Set();
+        runState.OnStarted();
     }
 
     /// <summary>
     /// Notifies the EventHandler immediately prior to this processor shutting down
     /// </summary>
-    private void NotifyShutdown()
+    /// <param name="runState"></param>
+    private void NotifyShutdown(EventProcessorState.RunState runState)
     {
         try
         {
@@ -222,6 +189,6 @@ public class EventProcessor<T, TDataProvider, TSequenceBarrierOptions, TEventHan
             _exceptionHandler.HandleOnShutdownException(e);
         }
 
-        _started.Reset();
+        runState.OnShutdown();
     }
 }

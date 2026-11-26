@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using Disruptor.PerfTests.Support;
 using Disruptor.Processing;
 using Disruptor.Util;
 using HdrHistogram;
@@ -51,10 +52,10 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
         _pinger.Reset(startCountdown, completedSignal, sessionContext.Histogram);
         _ponger.Reset(startCountdown);
 
-        var processorTask1 = _pongProcessor.Start();
-        var processorTask2 = _pingProcessor.Start();
-        _pongProcessor.WaitUntilStarted(TimeSpan.FromSeconds(5));
-        _pingProcessor.WaitUntilStarted(TimeSpan.FromSeconds(5));
+        var startTask1 = _pongProcessor.Start();
+        var startTask2 = _pingProcessor.Start();
+        startTask1.Wait(TimeSpan.FromSeconds(5));
+        startTask2.Wait(TimeSpan.FromSeconds(5));
 
         startCountdown.Signal();
         startCountdown.Wait();
@@ -64,9 +65,11 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
 
         sessionContext.Stop();
 
-        _pingProcessor.Halt();
-        _pongProcessor.Halt();
-        Task.WaitAll(processorTask1, processorTask2);
+        var stopTask1 = _pingProcessor.Halt();
+        var stopTask2 = _pongProcessor.Halt();
+        Task.WaitAll(stopTask1, stopTask2);
+
+        PerfTestUtil.FailIf(_pinger.HasInvalidValue, "Pinger processed an invalid value");
     }
 
     private class PingPongEvent
@@ -83,6 +86,7 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
         private ManualResetEvent _completedSignal;
         private long _t0;
         private long _counter;
+        private long _expectedCounter;
 
         public Pinger(RingBuffer<PingPongEvent> buffer)
         {
@@ -90,11 +94,15 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
             _pauseTimeTicks = StopwatchUtil.GetTimestampFromNanoseconds(_pauseNanos);
         }
 
+        public bool HasInvalidValue { get; private set; }
+
         public ValueTask OnBatch(EventBatch<PingPongEvent> batch, long sequence)
         {
             foreach (var data in batch)
             {
                 var t1 = Stopwatch.GetTimestamp();
+
+                HasInvalidValue |= data.Counter != _expectedCounter;
                 _histogram.RecordValueWithExpectedInterval(StopwatchUtil.ToNanoseconds(t1 - _t0), _pauseNanos);
 
                 if (data.Counter == _iterations)
@@ -117,6 +125,7 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
 
         private void SendPing()
         {
+            _expectedCounter = _counter;
             _t0 = Stopwatch.GetTimestamp();
             var next = _buffer.Next();
             _buffer[next].Counter = _counter;
@@ -145,6 +154,8 @@ public class PingPongSequencedLatencyTest_AsyncBatchHandler : ILatencyTest
             _completedSignal = completedSignal;
             _histogram = histogram;
             _counter = 0;
+            _expectedCounter = 0;
+            HasInvalidValue = false;
         }
     }
 

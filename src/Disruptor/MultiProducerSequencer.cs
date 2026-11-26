@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Disruptor.Dsl;
 using Disruptor.Util;
@@ -24,8 +25,6 @@ public sealed unsafe class MultiProducerSequencer : ISequencer
 
     // volatile in the Java version => always use Volatile.Read/Write or Interlocked methods to access this field
     private Sequence[] _gatingSequences = Array.Empty<Sequence>();
-
-    private readonly Sequence _gatingSequenceCache = new();
 
     [SuppressMessage("ReSharper", "PrivateFieldCanBeConvertedToLocalVariable", Justification = "Prevents the GC from collecting the array")]
     // availableBuffer tracks the state of each ringbuffer slot
@@ -55,6 +54,10 @@ public sealed unsafe class MultiProducerSequencer : ISequencer
     private readonly int _indexMask;
     private readonly int _indexShift;
 
+    // Java uses a reference type here, but it is not required because _gatingSequenceCache is not exposed
+    // outside MultiProducerSequencer, so a value type is more efficient.
+    private SequenceCache _gatingSequenceCache;
+
     public MultiProducerSequencer(int bufferSize)
         : this(bufferSize, SequencerFactory.DefaultWaitStrategy())
     {
@@ -82,20 +85,30 @@ public sealed unsafe class MultiProducerSequencer : ISequencer
 #endif
         _indexMask = bufferSize - 1;
         _indexShift = DisruptorUtil.Log2(bufferSize);
+        _gatingSequenceCache = new SequenceCache(Sequence.InitialCursorValue);
 
         _availableBuffer.AsSpan().Fill(-1);
     }
 
     /// <inheritdoc/>
-    public SequenceBarrier NewBarrier(params Sequence[] sequencesToTrack)
+    public SequenceBarrier NewBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
     {
-        return new SequenceBarrier(this, _waitStrategy, new DependentSequenceGroup(_cursor, sequencesToTrack));
+        var dependentSequences = new DependentSequenceGroup(_cursor, sequencesToTrack);
+        var sequenceWaiter = _waitStrategy.NewSequenceWaiter(owner, dependentSequences);
+
+        return new SequenceBarrier(this, sequenceWaiter, dependentSequences);
     }
 
     /// <inheritdoc/>
-    public AsyncSequenceBarrier NewAsyncBarrier(params Sequence[] sequencesToTrack)
+    public AsyncSequenceBarrier NewAsyncBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
     {
-        return new AsyncSequenceBarrier(this, _waitStrategy, new DependentSequenceGroup(_cursor, sequencesToTrack));
+        if (_waitStrategy is not IAsyncWaitStrategy asyncWaitStrategy)
+            throw new InvalidOperationException($"Unable to create an async barrier: the disruptor must be configured with an async wait strategy (e.g.: {nameof(AsyncWaitStrategy)}");
+
+        var dependentSequences = new DependentSequenceGroup(_cursor, sequencesToTrack);
+        var sequenceWaiter = asyncWaitStrategy.NewAsyncSequenceWaiter(owner, dependentSequences);
+
+        return new AsyncSequenceBarrier(this, sequenceWaiter, dependentSequences);
     }
 
     /// <inheritdoc/>
@@ -265,9 +278,9 @@ public sealed unsafe class MultiProducerSequencer : ISequencer
     private void SetAvailableBufferValue(int index, int flag)
     {
 #if NETCOREAPP
-        _availableBufferPointer[index] = flag;
+        Volatile.Write(ref _availableBufferPointer[index], flag);
 #else
-        _availableBuffer[index] = flag;
+        Volatile.Write(ref _availableBuffer[index], flag);
 #endif
     }
 
@@ -350,10 +363,37 @@ public sealed unsafe class MultiProducerSequencer : ISequencer
         if (_waitStrategy is not IAsyncWaitStrategy asyncWaitStrategy)
             throw new InvalidOperationException($"Unable to create an async event stream: the disruptor must be configured with an async wait strategy (e.g.: {nameof(AsyncWaitStrategy)}");
 
-        return new AsyncEventStream<T>(provider, asyncWaitStrategy, this, _cursor, gatingSequences);
+        var dependentSequences = new DependentSequenceGroup(_cursor, gatingSequences);
+        var sequenceWaiter = asyncWaitStrategy.NewAsyncSequenceWaiter(SequenceWaiterOwner.Unknown, dependentSequences);
+
+        return new AsyncEventStream<T>(provider, sequenceWaiter, this);
     }
 
     internal Sequence GetCursorSequence() => _cursor;
 
     internal IWaitStrategy GetWaitStrategy() => _waitStrategy;
+
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    internal struct SequenceCache
+    {
+        [FieldOffset(64)]
+        private long _value;
+
+        public SequenceCache(long value)
+        {
+            _value = value;
+        }
+
+        public long Value
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetValue(long value)
+        {
+            Volatile.Write(ref _value, value);
+        }
+    }
 }

@@ -7,9 +7,7 @@ namespace Disruptor.Tests.Support;
 
 public class DummyEventProcessor : IEventProcessor
 {
-    private readonly ManualResetEventSlim _runEvent = new();
-    private int _running;
-
+    private readonly EventProcessorState _state = new(new DummySequenceBarrier(), restartable: true);
 
     public DummyEventProcessor()
         : this(new Sequence())
@@ -22,30 +20,35 @@ public class DummyEventProcessor : IEventProcessor
     }
 
     public Sequence Sequence { get; }
+    public TaskCompletionSource? RunTaskCompletionSource { get; set; }
 
-    public void Halt()
+    public Task Halt()
     {
-        Thread.VolatileWrite(ref _running, 1);
-        _runEvent.Reset();
+        return _state.Halt();
     }
 
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    public void Dispose()
     {
-        return taskScheduler.ScheduleAndStart(Run, taskCreationOptions);
+        _state.Dispose();
     }
 
-    public void WaitUntilStarted(TimeSpan timeout)
+    public Task Start(TaskScheduler taskScheduler)
     {
-        _runEvent.Wait();
+        var runState = _state.Start();
+        taskScheduler.StartLongRunningTask(() => Run(runState));
+        return runState.StartTask;
     }
 
-    public bool IsRunning => Thread.VolatileRead(ref _running) == 1;
+    public bool IsRunning => _state.IsRunning;
 
-    public void Run()
+    public bool IsDisposed => _state.IsDisposed;
+
+    private void Run(EventProcessorState.RunState runState)
     {
-        if (Interlocked.Exchange(ref _running, 1) != 0)
-            throw new InvalidOperationException("Already running");
+        runState.OnStarted();
 
-        _runEvent.Set();
+        RunTaskCompletionSource?.Task.Wait();
+
+        runState.OnShutdown();
     }
 }

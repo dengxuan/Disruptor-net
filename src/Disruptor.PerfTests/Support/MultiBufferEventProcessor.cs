@@ -8,15 +8,14 @@ namespace Disruptor.PerfTests.Support;
 public class MultiBufferEventProcessor<T>
     where T : class
 {
-    private readonly ManualResetEventSlim _runEvent = new();
-    private volatile int _isRunning;
-    private readonly IDataProvider<T>[] _providers;
+    private readonly RingBuffer<T>[] _providers;
     private readonly SequenceBarrier[] _barriers;
     private readonly IEventHandler<T> _handler;
     private readonly Sequence[] _sequences;
+    private readonly EventProcessorState _state;
     private long _count;
 
-    public MultiBufferEventProcessor(IDataProvider<T>[] providers, SequenceBarrier[] barriers, IEventHandler<T> handler)
+    public MultiBufferEventProcessor(RingBuffer<T>[] providers, SequenceBarrier[] barriers, IEventHandler<T> handler)
     {
         if (providers.Length != barriers.Length)
             throw new ArgumentException();
@@ -30,50 +29,43 @@ public class MultiBufferEventProcessor<T>
         {
             _sequences[i] = new Sequence();
         }
+
+        _state = new EventProcessorState(new MultiBufferSequenceBarrier(barriers), restartable: true);
     }
 
-    public Task Start(TaskScheduler taskScheduler, TaskCreationOptions taskCreationOptions)
+    public Task StartLongRunning()
     {
-        return Task.Factory.StartNew(Run, CancellationToken.None, taskCreationOptions, taskScheduler);
+        var runState = _state.Start();
+        Task.Factory.StartNew(() => Run(runState), TaskCreationOptions.LongRunning);
+
+        return runState.StartTask;
     }
 
-    public void WaitUntilStarted(TimeSpan timeout)
+    private void Run(EventProcessorState.RunState runState)
     {
-        _runEvent.Wait();
-    }
+        runState.OnStarted();
 
-    public void Run()
-    {
-        if (Interlocked.Exchange(ref _isRunning, 1) != 0)
-            throw new ApplicationException("Already running");
-
-        _runEvent.Set();
-
-        foreach (var barrier in _barriers)
-        {
-            barrier.ResetProcessing();
-        }
-
-        var barrierLength = _barriers.Length;
+        var cancellationToken = runState.CancellationToken;
+        var barriers = _barriers;
 
         while (true)
         {
             try
             {
-                for (var i = 0; i < barrierLength; i++)
+                for (var i = 0; i < barriers.Length; i++)
                 {
-                    var waitResult = _barriers[i].WaitFor(-1);
+                    var waitResult = barriers[i].WaitForPublishedSequence(-1, cancellationToken);
                     if (waitResult.IsTimeout)
                         continue;
 
                     var available = waitResult.UnsafeAvailableSequence;
                     var sequence = _sequences[i];
+                    var dataProvider = _providers[i];
 
                     var nextSequence = sequence.Value + 1;
-
-                    for (var l = nextSequence; l <= available; l++)
+                    for (var s = nextSequence; s <= available; s++)
                     {
-                        _handler.OnEvent(_providers[i][l], l, l == available);
+                        _handler.OnEvent(dataProvider[s], s, s == available);
                     }
 
                     sequence.SetValue(available);
@@ -83,10 +75,9 @@ public class MultiBufferEventProcessor<T>
 
                 Thread.Yield();
             }
-            catch (OperationCanceledException) when (_barriers[0].IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                if (_isRunning == 0)
-                    break;
+                break;
             }
             catch (Exception e)
             {
@@ -94,6 +85,8 @@ public class MultiBufferEventProcessor<T>
                 break;
             }
         }
+
+        runState.OnShutdown();
     }
 
     public long Count => _count;
@@ -103,12 +96,29 @@ public class MultiBufferEventProcessor<T>
         return _sequences;
     }
 
-    public void Halt()
+    public Task Halt()
     {
-        _isRunning = 0;
-        _runEvent.Reset();
-        _barriers[0].CancelProcessing();
+        return _state.Halt();
     }
 
-    public bool IsRunning => _isRunning == 1;
+    public bool IsRunning => _state.IsRunning;
+
+    private class MultiBufferSequenceBarrier(SequenceBarrier[] barriers) : ICancellableBarrier, IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var barrier in barriers)
+            {
+                barrier.Dispose();
+            }
+        }
+
+        public void CancelProcessing()
+        {
+            foreach (var barrier in barriers)
+            {
+                barrier.CancelProcessing();
+            }
+        }
+    }
 }

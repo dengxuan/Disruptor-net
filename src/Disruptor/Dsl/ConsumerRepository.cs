@@ -1,34 +1,28 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using Disruptor.Processing;
 
 namespace Disruptor.Dsl;
 
-internal class ConsumerRepository : IEnumerable<IConsumerInfo>
+internal class ConsumerRepository
 {
-    private readonly Dictionary<object, EventProcessorInfo> _eventProcessorInfoByEventHandler;
-    private readonly Dictionary<Sequence, IConsumerInfo> _eventProcessorInfoBySequence;
+    private readonly Dictionary<IEventHandler, EventProcessorInfo> _eventProcessorInfoByEventHandler = new(new IdentityComparer<IEventHandler>());
+    private readonly Dictionary<Sequence, IConsumerInfo> _eventProcessorInfoBySequence = new(new IdentityComparer<Sequence>());
     private readonly List<IConsumerInfo> _consumerInfos = new();
 
-    public ConsumerRepository()
+    public void AddOwnedProcessor(IEventProcessor eventProcessor, IEventHandler eventHandler, DependentSequenceGroup dependentSequences)
     {
-        _eventProcessorInfoByEventHandler = new Dictionary<object, EventProcessorInfo>(new IdentityComparer<object>());
-        _eventProcessorInfoBySequence = new Dictionary<Sequence, IConsumerInfo>(new IdentityComparer<Sequence>());
-    }
-
-    public void Add(IEventProcessor eventProcessor, object eventHandler, DependentSequenceGroup dependentSequences)
-    {
-        var consumerInfo = new EventProcessorInfo(eventProcessor, eventHandler, dependentSequences);
+        var consumerInfo = new EventProcessorInfo(eventProcessor, eventHandler, dependentSequences, true);
         _eventProcessorInfoByEventHandler[eventHandler] = consumerInfo;
         _eventProcessorInfoBySequence[eventProcessor.Sequence] = consumerInfo;
         _consumerInfos.Add(consumerInfo);
     }
 
-    public void Add(IEventProcessor processor)
+    public void Add(IEventProcessor processor, bool owned)
     {
-        var consumerInfo = new EventProcessorInfo(processor, null, null);
+        var consumerInfo = new EventProcessorInfo(processor, null, null, owned);
         _eventProcessorInfoBySequence [processor.Sequence] = consumerInfo;
         _consumerInfos.Add(consumerInfo);
     }
@@ -63,7 +57,7 @@ internal class ConsumerRepository : IEnumerable<IConsumerInfo>
         return false;
     }
 
-    public IEventProcessor GetEventProcessorFor(object eventHandler)
+    public IEventProcessor GetEventProcessorFor(IEventHandler eventHandler)
     {
         var found = _eventProcessorInfoByEventHandler.TryGetValue(eventHandler, out var eventProcessorInfo);
         if(!found)
@@ -74,7 +68,7 @@ internal class ConsumerRepository : IEnumerable<IConsumerInfo>
         return eventProcessorInfo!.EventProcessor;
     }
 
-    public Sequence GetSequenceFor(object eventHandler)
+    public Sequence GetSequenceFor(IEventHandler eventHandler)
     {
         return GetEventProcessorFor(eventHandler).Sequence;
     }
@@ -90,16 +84,39 @@ internal class ConsumerRepository : IEnumerable<IConsumerInfo>
         }
     }
 
-    public DependentSequenceGroup? GetDependentSequencesFor(object eventHandler)
+    public DependentSequenceGroup? GetDependentSequencesFor(IEventHandler eventHandler)
     {
         return _eventProcessorInfoByEventHandler.TryGetValue(eventHandler, out var eventProcessorInfo) ? eventProcessorInfo.DependentSequences : null;
     }
 
-    public IEnumerator<IConsumerInfo> GetEnumerator() => _consumerInfos.GetEnumerator();
-
-    IEnumerator IEnumerable.GetEnumerator()
+    public Task StartAll(TaskScheduler taskScheduler)
     {
-        return GetEnumerator();
+        var startTasks = new List<Task>(_consumerInfos.Count);
+        foreach (var consumerInfo in _consumerInfos)
+        {
+            startTasks.Add(consumerInfo.Start(taskScheduler));
+        }
+
+        return Task.WhenAll(startTasks);
+    }
+
+    public Task HaltAll()
+    {
+        var haltTasks = new List<Task>(_consumerInfos.Count);
+        foreach (var consumerInfo in _consumerInfos)
+        {
+            haltTasks.Add(consumerInfo.Halt());
+        }
+
+        return Task.WhenAll(haltTasks);
+    }
+
+    public void DisposeAll()
+    {
+        foreach (var consumerInfo in _consumerInfos)
+        {
+            consumerInfo.Dispose();
+        }
     }
 
     private class IdentityComparer<TKey> : IEqualityComparer<TKey>

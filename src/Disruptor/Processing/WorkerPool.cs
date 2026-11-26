@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -12,13 +14,13 @@ namespace Disruptor.Processing;
 /// Once a WorkerPool has been halted it cannot be started again.
 /// </summary>
 /// <typeparam name="T">event to be processed by a pool of workers</typeparam>
-public sealed class WorkerPool<T> where T : class
+public sealed class WorkerPool<T> : IDisposable
+    where T : class
 {
-    private volatile int _runState = ProcessorRunStates.Idle;
     private readonly Sequence _workSequence = new();
     private readonly RingBuffer<T> _ringBuffer;
-    // WorkProcessors are created to wrap each of the provided WorkHandlers
     private readonly WorkProcessor<T>[] _workProcessors;
+    private int _state;
 
     /// <summary>
     /// Create a worker pool to enable an array of <see cref="IWorkHandler{T}"/>s to consume published sequences.
@@ -27,57 +29,46 @@ public sealed class WorkerPool<T> where T : class
     /// called before the work pool is started.
     /// </summary>
     /// <param name="ringBuffer">ringBuffer of events to be consumed.</param>
-    /// <param name="sequenceBarrier">sequenceBarrier on which the workers will depend.</param>
+    /// <param name="barrierSequences">sequences of the processors that must run before</param>
     /// <param name="exceptionHandler">exceptionHandler to callback when an error occurs which is not handled by the <see cref="IWorkHandler{T}"/>s.</param>
     /// <param name="workHandlers">workHandlers to distribute the work load across.</param>
-    public WorkerPool(RingBuffer<T> ringBuffer, SequenceBarrier sequenceBarrier, IExceptionHandler<T> exceptionHandler, params IWorkHandler<T>[] workHandlers)
+    public WorkerPool(RingBuffer<T> ringBuffer, Sequence[] barrierSequences, IExceptionHandler<T> exceptionHandler, params IWorkHandler<T>[] workHandlers)
     {
+        if (workHandlers.Length == 0)
+            throw new ArgumentException("Unable to create worker pool without any work handlers.");
+
         _ringBuffer = ringBuffer;
-        _workProcessors = new WorkProcessor<T>[workHandlers.Length];
+        _workProcessors = workHandlers.Select(x => CreateWorkProcessor(x, _workSequence)).ToArray();
 
-        for (var i = 0; i < workHandlers.Length; i++)
+        DependentSequences = _workProcessors[0].DependentSequences;
+
+        WorkProcessor<T> CreateWorkProcessor(IWorkHandler<T> workHandler, Sequence workSequence)
         {
-            _workProcessors[i] = new WorkProcessor<T>(
-                ringBuffer,
-                sequenceBarrier,
-                workHandlers[i],
-                exceptionHandler,
-                _workSequence);
+            var sequenceBarrier = ringBuffer.NewBarrier(SequenceWaiterOwner.WorkHandler(workHandler), barrierSequences);
+            return new WorkProcessor<T>(ringBuffer, sequenceBarrier, workHandler, exceptionHandler, workSequence);
         }
     }
 
     /// <summary>
-    /// Construct a work pool with an internal <see cref="RingBuffer{T}"/> for convenience.
+    /// Create a worker pool to enable an array of <see cref="IWorkHandler{T}"/>s to consume published sequences.
     ///
-    /// This option does not require <see cref="ISequencer.AddGatingSequences"/> to be called before the work pool is started.
+    /// This option requires a pre-configured <see cref="RingBuffer{T}"/> which must have <see cref="ISequencer.AddGatingSequences"/>
+    /// called before the work pool is started.
     /// </summary>
-    /// <param name="eventFactory">eventFactory for filling the <see cref="RingBuffer{T}"/></param>
-    /// <param name="exceptionHandler">exceptionHandler to callback when an error occurs which is not handled by the <see cref="IWorkHandler{T}"/>s.</param>
-    /// <param name="workHandlers">workHandlers to distribute the work load across.</param>
-    public WorkerPool(Func<T> eventFactory, IExceptionHandler<T> exceptionHandler, params IWorkHandler<T>[] workHandlers)
-
+    /// <param name="ringBuffer">ringBuffer of events to be consumed.</param>
+    /// <param name="workProcessors">event processors of the target <see cref="IWorkHandler{T}"/>.</param>
+    public WorkerPool(RingBuffer<T> ringBuffer, WorkProcessor<T>[] workProcessors)
     {
-        _ringBuffer = RingBuffer<T>.CreateMultiProducer(eventFactory, 1024, new BlockingWaitStrategy());
-        var barrier = _ringBuffer.NewBarrier();
-        _workProcessors = new WorkProcessor<T>[workHandlers.Length];
+        if (workProcessors.Length == 0)
+            throw new ArgumentException("Unable to create worker pool without any work processors.");
 
-        for (var i = 0; i < workHandlers.Length; i++)
-        {
-            _workProcessors[i] = new WorkProcessor<T>(
-                _ringBuffer,
-                barrier,
-                workHandlers[i],
-                exceptionHandler,
-                _workSequence);
-        }
+        _ringBuffer = ringBuffer;
+        _workProcessors = workProcessors;
 
-        _ringBuffer.AddGatingSequences(GetWorkerSequences());
+        DependentSequences = _workProcessors[0].DependentSequences;
     }
 
-    /// <summary>
-    /// The <see cref="RingBuffer{T}"/> used by this worker pool.
-    /// </summary>
-    public RingBuffer<T> RingBuffer => _ringBuffer;
+    public DependentSequenceGroup DependentSequences { get; }
 
     /// <summary>
     /// Get an array of <see cref="Sequence"/>s representing the progress of the workers.
@@ -95,26 +86,10 @@ public sealed class WorkerPool<T> where T : class
     }
 
     /// <summary>
-    /// Waits before the event processors are started.
-    /// </summary>
-    /// <param name="timeout">maximum wait duration</param>
-    public void WaitUntilStarted(TimeSpan timeout)
-    {
-        var stopwatch = Stopwatch.StartNew();
-
-        foreach (var workProcessor in _workProcessors)
-        {
-            var elapsed = stopwatch.Elapsed;
-            var remaining = timeout >= elapsed ? timeout - elapsed : TimeSpan.Zero;
-            workProcessor.WaitUntilStarted(remaining);
-        }
-    }
-
-    /// <summary>
     /// Start the worker pool processing events in sequence.
     /// </summary>
     /// <exception cref="InvalidOperationException">if the pool is already started or halted</exception>
-    public RingBuffer<T> Start()
+    public Task Start()
     {
         return Start(TaskScheduler.Default);
     }
@@ -123,62 +98,98 @@ public sealed class WorkerPool<T> where T : class
     /// Start the worker pool processing events in sequence.
     /// </summary>
     /// <exception cref="InvalidOperationException">if the pool is already started or halted</exception>
-    public RingBuffer<T> Start(TaskScheduler taskScheduler)
+    public Task Start(TaskScheduler taskScheduler)
     {
-        var previousRunState = Interlocked.CompareExchange(ref _runState, ProcessorRunStates.Running, ProcessorRunStates.Idle);
-        if (previousRunState == ProcessorRunStates.Running)
+        var previousState = Interlocked.CompareExchange(ref _state, (int)State.Running, (int)State.Ready);
+        if (previousState != (int)State.Ready)
         {
-            throw new InvalidOperationException("WorkerPool is already running");
-        }
-
-        if (previousRunState == ProcessorRunStates.Halted)
-        {
-            throw new InvalidOperationException("WorkerPool is halted and cannot be restarted");
+            throw new InvalidOperationException($"WorkerPool cannot be started in the {(State)previousState} state.");
         }
 
         var cursor = _ringBuffer.Cursor;
         _workSequence.SetValue(cursor);
 
+        var startTasks = new List<Task>(_workProcessors.Length);
+
         foreach (var workProcessor in _workProcessors)
         {
             workProcessor.Sequence.SetValue(cursor);
-            workProcessor.StartLongRunning(taskScheduler);
+            startTasks.Add(workProcessor.Start(taskScheduler));
         }
 
-        return _ringBuffer;
-    }
-
-    /// <summary>
-    /// Wait for the <see cref="RingBuffer{T}"/> to drain of published events then halt the workers.
-    /// </summary>
-    public void DrainAndHalt()
-    {
-        var workerSequences = GetWorkerSequences();
-        while (_ringBuffer.Cursor > DisruptorUtil.GetMinimumSequence(workerSequences))
-        {
-            Thread.Sleep(0);
-        }
-
-        foreach (var workProcessor in _workProcessors)
-        {
-            workProcessor.Halt();
-        }
-
-        _runState = ProcessorRunStates.Halted;
+        return Task.WhenAll(startTasks);
     }
 
     /// <summary>
     /// Halt all workers immediately at then end of their current cycle.
     /// </summary>
-    public void Halt()
+    public Task Halt()
     {
-        foreach (var workProcessor in _workProcessors)
+        var previousState = Interlocked.CompareExchange(ref _state, (int)State.Halted, (int)State.Running);
+        if (previousState != (int)State.Running)
         {
-            workProcessor.Halt();
+            throw new InvalidOperationException($"WorkerPool cannot be halted in the {(State)previousState} state.");
         }
 
-        _runState = ProcessorRunStates.Halted;
+        var haltTasks = new List<Task>(_workProcessors.Length);
+
+        foreach (var workProcessor in _workProcessors)
+        {
+            haltTasks.Add(workProcessor.Halt());
+        }
+
+        return Task.WhenAll(haltTasks);
     }
 
-    public bool IsRunning => _runState == ProcessorRunStates.Running;
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _state, (int)State.Disposed) == (int)State.Disposed)
+        {
+            return;
+        }
+
+        foreach (var workProcessor in _workProcessors)
+        {
+            workProcessor.Dispose();
+        }
+    }
+
+    public bool IsRunning
+    {
+        get
+        {
+            foreach (var workProcessor in _workProcessors)
+            {
+                if (workProcessor.IsRunning)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Indicates whether all messages have been consumed.
+    /// </summary>
+    public bool HasBacklog()
+    {
+        var cursor  = _ringBuffer.Cursor;
+        foreach (var workProcessor in _workProcessors)
+        {
+            if (cursor > workProcessor.Sequence.Value)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private enum State
+    {
+        Ready,
+        Running,
+        Halted,
+        Disposed,
+    }
 }

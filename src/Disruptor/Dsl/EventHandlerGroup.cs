@@ -41,7 +41,7 @@ public class EventHandlerGroup<T> where T : class
     {
         foreach (var eventProcessor in processors)
         {
-            _consumerRepository.Add(eventProcessor);
+            _consumerRepository.Add(eventProcessor, false);
         }
         return new EventHandlerGroup<T>(_disruptor, _consumerRepository, processors.Select(p => p.Sequence).Concat(_sequences));
     }
@@ -163,12 +163,12 @@ public class EventHandlerGroup<T> where T : class
     /// <summary>
     /// Create a sequence barrier for the processors in this group.
     /// This allows custom event processors to have dependencies on
-    /// <see cref="IEventProcessor{T}"/>s created by the disruptor.
+    /// event processors created by the disruptor.
     /// </summary>
     /// <returns>a <see cref="SequenceBarrier"/> including all the processors in this group.</returns>
     public SequenceBarrier AsSequenceBarrier()
     {
-        return _disruptor.RingBuffer.NewBarrier(_sequences);
+        return _disruptor.RingBuffer.NewBarrier(SequenceWaiterOwner.Unknown, _sequences);
     }
 
     /// <summary>
@@ -179,6 +179,6 @@ public class EventHandlerGroup<T> where T : class
     /// <returns>a <see cref="AsyncSequenceBarrier"/> including all the processors in this group.</returns>
     public AsyncSequenceBarrier AsAsyncSequenceBarrier()
     {
-        return _disruptor.RingBuffer.NewAsyncBarrier(_sequences);
+        return _disruptor.RingBuffer.NewAsyncBarrier(SequenceWaiterOwner.Unknown, _sequences);
     }
 }

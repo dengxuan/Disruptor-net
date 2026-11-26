@@ -1,8 +1,9 @@
-﻿using System.Threading.Tasks;
+﻿using System;
+using System.Threading.Tasks;
 
 namespace Disruptor.Dsl;
 
-internal interface IConsumerInfo
+internal interface IConsumerInfo : IDisposable
 {
     Sequence[] Sequences { get; }
 
@@ -10,9 +11,9 @@ internal interface IConsumerInfo
 
     bool IsEndOfChain { get; }
 
-    void Start(TaskScheduler taskScheduler);
+    Task Start(TaskScheduler taskScheduler);
 
-    void Halt();
+    Task Halt();
 
     void MarkAsUsedInBarrier();
 

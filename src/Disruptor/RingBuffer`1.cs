@@ -21,7 +21,7 @@ public sealed class RingBuffer<T> : RingBuffer, IDataProvider<T>, ISequenced
     /// <param name="sequencer">sequencer to handle the ordering of events moving through the RingBuffer.</param>
     /// <exception cref="ArgumentException">if bufferSize is less than 1 or not a power of 2</exception>
     public RingBuffer(Func<T> eventFactory, ISequencer sequencer)
-        : base(sequencer, typeof(T), _bufferPadRef)
+        : base(sequencer, new T[sequencer.BufferSize + 2 * _bufferPadRef])
     {
         Fill(eventFactory);
     }
@@ -216,11 +216,12 @@ public sealed class RingBuffer<T> : RingBuffer, IDataProvider<T>, ISequenced
     /// Create a new sequence barrier to be used by an event processor to track which messages
     /// are available to be read from the ring buffer given a list of sequences to track.
     /// </summary>
+    /// <param name="owner">The owner of the sequence waiter.</param>
     /// <param name="sequencesToTrack">the additional sequences to track</param>
     /// <returns>A sequence barrier that will track the specified sequences.</returns>
-    public AsyncSequenceBarrier NewAsyncBarrier(params Sequence[] sequencesToTrack)
+    public AsyncSequenceBarrier NewAsyncBarrier(SequenceWaiterOwner owner, params Sequence[] sequencesToTrack)
     {
-        return _sequencerDispatcher.Sequencer.NewAsyncBarrier(sequencesToTrack);
+        return _sequencerDispatcher.Sequencer.NewAsyncBarrier(owner, sequencesToTrack);
     }
 
     /// <summary>
